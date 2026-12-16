@@ -1,0 +1,15 @@
+[
+  {
+    "AllowedOrigins": [
+      "https://gympulse-cloud-2026-11.web.app",
+      "https://gympulse-cloud-2026-11.firebaseapp.com",
+      "https://gympulse-app-292015937239.web.app",
+      "https://gympulse-three.vercel.app",
+      "http://localhost:5000"
+    ],
+    "AllowedMethods": ["GET", "PUT", "HEAD"],
+    "AllowedHeaders": ["Content-Type"],
+    "ExposeHeaders": ["ETag"],
+    "MaxAgeSeconds": 3600
+  }
+]

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0B1220" />
+    <title>GymPulse · Member Check-In</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="checkin.css" />
+  </head>
+  <body>
+    <main class="checkin-shell">
+      <section class="checkin-card" aria-label="Member attendance check-in">
+        <header class="checkin-header">
+          <div id="gym-logo-wrap" class="hidden" style="margin-bottom:10px;">
+            <img id="gym-custom-logo" alt="Gym logo" style="width:56px;height:56px;object-fit:contain;border-radius:12px;background:#fff;padding:4px;" />
+          </div>
+          <div class="brand-pill">
+            <span class="brand-dot">G</span>
+            <span>GYMPULSE ATTENDANCE</span>
+          </div>
+          <h1 id="gym-name">Loading gym…</h1>
+          <div class="live-meta">
+            <span id="live-date">—</span>
+            <span class="meta-sep">•</span>
+            <span id="live-clock">--:--</span>
+          </div>
+        </header>
+
+        <div class="checkin-body">
+          <div class="field-group">
+            <label for="member-identifier">Member ID or Phone Number</label>
+            <div class="input-wrap">
+              <input
+                id="member-identifier"
+                type="text"
+                inputmode="text"
+                autocomplete="off"
+                placeholder="e.g. GYM-1 or 9876543210"
+              />
+              <button id="clear-identifier" class="clear-btn hidden" type="button" aria-label="Clear">✕</button>
+            </div>
+          </div>
+
+          <div class="action-grid">
+            <button id="btn-checkin" class="action-btn btn-in" type="button">
+              <span class="btn-icon">↳</span>
+              <span class="btn-text">
+                <strong>Check In</strong>
+                <small>Mark present now</small>
+              </span>
+            </button>
+            <button id="btn-checkout" class="action-btn btn-out" type="button">
+              <span class="btn-icon">↰</span>
+              <span class="btn-text">
+                <strong>Check Out</strong>
+                <small>Finish workout</small>
+              </span>
+            </button>
+          </div>
+
+          <div id="feedback-box" class="feedback hidden" role="status" aria-live="polite"></div>
+        </div>
+
+        <footer class="checkin-footer">
+          <img src="techgajana_logo_light.png" alt="TechGajana" class="footer-logo" />
+          <span>Powered by TechGajana Private Limited</span>
+        </footer>
+      </section>
+    </main>
+    <div id="error-modal" class="error-modal hidden" role="alertdialog" aria-modal="true" aria-labelledby="error-modal-title">
+      <div class="error-modal-card">
+        <div class="error-modal-icon" aria-hidden="true">!</div>
+        <h2 id="error-modal-title">Check-In Blocked</h2>
+        <p id="error-modal-detail"></p>
+        <button id="error-modal-ok" class="error-modal-btn" type="button">OK</button>
+      </div>
+    </div>
+    <script type="module" src="checkin.js"></script>
+  </body>
+</html>

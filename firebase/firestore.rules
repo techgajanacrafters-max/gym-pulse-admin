@@ -1,0 +1,406 @@
+// Cross-device staff identity link support.
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isPlatformAdmin() {
+      return signedIn()
+        && request.auth.token.email != null
+        && request.auth.token.email.lower() == 'techgajana@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function isTenantMember(tenantId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/tenants/$(tenantId)/memberships/$(request.auth.uid))
+        && get(/databases/$(database)/documents/tenants/$(tenantId)/memberships/$(request.auth.uid)).data.active == true;
+    }
+
+    function isTenantOwner(tenantId) {
+      return isTenantMember(tenantId)
+        && get(/databases/$(database)/documents/tenants/$(tenantId)/memberships/$(request.auth.uid)).data.role == 'OWNER'
+        && get(/databases/$(database)/documents/tenants/$(tenantId)).data.ownerUid == request.auth.uid;
+    }
+
+    // Some older gym records predate the memberships subcollection. The
+    // trusted ownerUid field still identifies their owner for legacy reads.
+    function isLegacyTenantOwner(tenantId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/tenants/$(tenantId))
+        && get(/databases/$(database)/documents/tenants/$(tenantId)).data.ownerUid == request.auth.uid;
+    }
+
+    function isTenantStaff(tenantId) {
+      return isTenantMember(tenantId)
+        && get(/databases/$(database)/documents/tenants/$(tenantId)/memberships/$(request.auth.uid)).data.role == 'STAFF';
+    }
+
+    function gymOwnerUid(gymId) {
+      return get(/databases/$(database)/documents/gyms/$(gymId)).data.ownerUid;
+    }
+
+    function isGymOwner(gymId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/gyms/$(gymId))
+        && gymOwnerUid(gymId) == request.auth.uid;
+    }
+
+    function isActiveGymStaffProfile(gymId, staffUid) {
+      return exists(/databases/$(database)/documents/gyms/$(gymId)/gym_owners/$(gymOwnerUid(gymId))/staffs/$(staffUid))
+        && get(/databases/$(database)/documents/gyms/$(gymId)/gym_owners/$(gymOwnerUid(gymId))/staffs/$(staffUid)).data.get('active', false) == true
+        && get(/databases/$(database)/documents/gyms/$(gymId)/gym_owners/$(gymOwnerUid(gymId))/staffs/$(staffUid)).data.get('role', '') == 'STAFF'
+        && request.auth.token.email is string
+        && get(/databases/$(database)/documents/gyms/$(gymId)/gym_owners/$(gymOwnerUid(gymId))/staffs/$(staffUid)).data.get('email', '') is string
+        && get(/databases/$(database)/documents/gyms/$(gymId)/gym_owners/$(gymOwnerUid(gymId))/staffs/$(staffUid)).data.get('email', '').lower() == request.auth.token.email.lower();
+    }
+
+    function isIndexedGymStaff(gymId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid)/gyms/$(gymId))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)/gyms/$(gymId)).data.get('staffUid', '') is string
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)/gyms/$(gymId)).data.get('staffUid', '') != ''
+        && isActiveGymStaffProfile(
+          gymId,
+          get(/databases/$(database)/documents/users/$(request.auth.uid)/gyms/$(gymId)).data.get('staffUid', '')
+        );
+    }
+
+    function isIndexedGymStaffRecord(gymId, staffUid) {
+      return isIndexedGymStaff(gymId)
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)/gyms/$(gymId)).data.get('staffUid', '') == staffUid;
+    }
+
+    function isGymStaff(gymId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/gyms/$(gymId))
+        && (
+          isActiveGymStaffProfile(gymId, request.auth.uid)
+          || isIndexedGymStaff(gymId)
+          || isTenantStaff(gymId)
+        );
+    }
+
+    function gymAccessEnabled(gymId) {
+      return (!exists(/databases/$(database)/documents/gyms/$(gymId))
+          || get(/databases/$(database)/documents/gyms/$(gymId)).data
+            .get('adminControl', {}).get('status', 'active') == 'active')
+        && (!exists(/databases/$(database)/documents/tenants/$(gymId))
+          || get(/databases/$(database)/documents/tenants/$(gymId)).data
+            .get('adminControl', {}).get('status', 'active') == 'active');
+    }
+
+    // Let an owner or staff account read the gym's control status so the app
+    // can explain a pause. Operational records are separately access-gated.
+    function isGymIdentity(gymId) {
+      return isGymOwner(gymId) || isGymStaff(gymId) || isTenantMember(gymId);
+    }
+
+    function isGymMember(gymId) {
+      return gymAccessEnabled(gymId) && isGymIdentity(gymId);
+    }
+
+    function isLegacyGymRecord() {
+      return (resource.data.get('tenantId', '') is string
+          && isGymOwner(resource.data.get('tenantId', '')))
+        || (resource.data.get('tenant_id', '') is string
+          && isGymOwner(resource.data.get('tenant_id', '')))
+        || (resource.data.get('gymId', '') is string
+          && isGymOwner(resource.data.get('gymId', '')))
+        || (resource.data.get('gym_id', '') is string
+          && isGymOwner(resource.data.get('gym_id', '')));
+    }
+
+    match /platform_admins/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn()
+        && request.auth.uid == uid
+        && request.auth.token.email != null
+        && request.auth.token.email.lower() == 'techgajana@gmail.com'
+        && request.auth.token.email_verified == true;
+      allow list, delete: if false;
+    }
+
+    match /platform_alerts/{alertId} {
+      allow get, list: if isPlatformAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /users/{uid}/gyms/{tenantId} {
+      function gymOwnerCanIndexActiveStaff() {
+        return isGymOwner(tenantId)
+          && request.resource.data.role == 'STAFF'
+          && request.resource.data.tenantId == tenantId
+          && getAfter(/databases/$(database)/documents/gyms/$(tenantId)/gym_owners/$(request.auth.uid)/staffs/$(uid)).data.active == true
+          && getAfter(/databases/$(database)/documents/gyms/$(tenantId)/gym_owners/$(request.auth.uid)/staffs/$(uid)).data.email == request.resource.data.email;
+      }
+
+      allow read, update, delete: if signedIn() && request.auth.uid == uid;
+      allow create: if (signedIn() && request.auth.uid == uid)
+        || gymOwnerCanIndexActiveStaff();
+    }
+
+    // Staff sign-in can recover a missing users/{uid}/gyms index from the
+    // canonical roster. The query is constrained to the caller's own Auth
+    // email, so it cannot enumerate other gyms' staff records.
+    match /{path=**}/staffs/{staffUid} {
+      allow list: if signedIn()
+        && request.auth.token.email is string
+        && resource.data.get('email', '') is string
+        && resource.data.get('email', '').lower() == request.auth.token.email.lower();
+    }
+
+    // New canonical gym hierarchy. Operational data belongs to the gym
+    // owner's document; legacy tenants remain available during migration.
+    match /gyms/{gymId} {
+      allow create: if signedIn() && request.resource.data.ownerUid == request.auth.uid;
+      allow get: if true;
+      allow list: if isPlatformAdmin();
+      allow update: if isPlatformAdmin()
+        || (isGymOwner(gymId)
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['adminControl']))
+        || (signedIn()
+          && resource.data.ownerUid == request.auth.uid
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['adminControl'])
+          && request.resource.data.ownerUid == resource.data.ownerUid);
+      allow delete: if isPlatformAdmin();
+
+      match /gym_owners/{ownerUid} {
+        allow read: if isPlatformAdmin()
+          || (signedIn() && request.auth.uid == ownerUid)
+          || isGymMember(gymId)
+          || isTenantMember(gymId);
+        allow create: if signedIn()
+          && request.auth.uid == ownerUid
+          && getAfter(/databases/$(database)/documents/gyms/$(gymId)).data.ownerUid == request.auth.uid
+          && request.resource.data.role == 'OWNER'
+          && request.resource.data.active == true;
+        allow update: if isPlatformAdmin()
+          || (signedIn()
+            && ownerUid == request.auth.uid
+            && isGymOwner(gymId)
+            && request.resource.data.role == 'OWNER'
+            && request.resource.data.active == true
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'role', 'active', 'name', 'email', 'joinedAt', 'updatedAt'
+            ]));
+        allow delete: if isPlatformAdmin();
+
+        match /subscriptions/{documentId} {
+          allow read: if isPlatformAdmin() || isGymOwner(gymId) || isGymStaff(gymId);
+          allow create, update: if isPlatformAdmin();
+          allow delete: if isPlatformAdmin();
+        }
+
+        match /_meta/{documentId} {
+          allow read: if isPlatformAdmin() || isGymMember(gymId);
+          allow create, update, delete: if isPlatformAdmin() || isGymOwner(gymId);
+        }
+
+        match /staffs/{staffUid} {
+          allow read: if isPlatformAdmin()
+            || isGymOwner(gymId)
+            || (signedIn() && request.auth.uid == staffUid)
+            || isIndexedGymStaffRecord(gymId, staffUid);
+          allow create, update, delete: if isPlatformAdmin()
+            || (gymAccessEnabled(gymId) && isGymOwner(gymId));
+        }
+
+        match /{collectionId}/{documentId} {
+          allow read: if ownerUid == gymOwnerUid(gymId)
+            && collectionId in [
+              'gym_profile', 'plans', 'members', 'payments', 'payment_reports',
+              'membership_history', 'attendance', 'reminder_rules', 'settings', 'reports'
+            ]
+            && (isPlatformAdmin()
+              || (gymAccessEnabled(gymId)
+                && (isGymIdentity(gymId) || isTenantMember(gymId))));
+          allow create: if ownerUid == gymOwnerUid(gymId)
+            && collectionId in [
+              'gym_profile', 'plans', 'members', 'payments', 'payment_reports',
+              'membership_history', 'attendance', 'reminder_rules', 'settings', 'reports'
+            ]
+            && (isPlatformAdmin()
+              || (gymAccessEnabled(gymId)
+                && (isGymOwner(gymId)
+                  || (collectionId in ['attendance', 'members']
+                    && isGymStaff(gymId)))));
+          allow update: if ownerUid == gymOwnerUid(gymId)
+            && collectionId in [
+              'gym_profile', 'plans', 'members', 'payments', 'payment_reports',
+              'membership_history', 'attendance', 'reminder_rules', 'settings', 'reports'
+            ]
+            && (isPlatformAdmin()
+              || (gymAccessEnabled(gymId)
+                && (isGymOwner(gymId)
+                  || (collectionId == 'attendance' && isGymStaff(gymId)))));
+          allow delete: if ownerUid == gymOwnerUid(gymId)
+            && collectionId in [
+              'gym_profile', 'plans', 'members', 'payments', 'payment_reports',
+              'membership_history', 'attendance', 'reminder_rules', 'settings', 'reports'
+            ]
+            && (isPlatformAdmin()
+              || (gymAccessEnabled(gymId) && isGymOwner(gymId)));
+        }
+      }
+    }
+
+    match /tenants/{tenantId} {
+      allow create: if signedIn() && request.resource.data.ownerUid == request.auth.uid;
+      allow read: if isPlatformAdmin()
+        || isTenantMember(tenantId)
+        || (signedIn() && resource.data.ownerUid == request.auth.uid);
+      allow update: if isPlatformAdmin()
+        || isTenantOwner(tenantId)
+        || (signedIn() && resource.data.ownerUid == request.auth.uid);
+      allow delete: if isPlatformAdmin();
+
+      match /memberships/{uid} {
+        allow read: if isPlatformAdmin()
+          || (signedIn() && request.auth.uid == uid)
+          || isTenantOwner(tenantId);
+        allow create: if signedIn()
+          && request.auth.uid == uid
+          && request.resource.data.role == 'OWNER'
+          && request.resource.data.active == true
+          && getAfter(/databases/$(database)/documents/tenants/$(tenantId)).data.ownerUid == request.auth.uid;
+        allow update, delete: if isPlatformAdmin() || isTenantOwner(tenantId);
+      }
+
+      match /subscription/{documentId} {
+        allow read: if isPlatformAdmin() || isTenantMember(tenantId);
+        allow create, update: if isPlatformAdmin();
+        allow delete: if false;
+      }
+
+      // The app uses this private marker to know whether the initial cloud
+      // import has completed. Keep it limited to the platform admin and gym
+      // owner; regular staff do not need access to sync metadata.
+      match /_meta/{documentId} {
+        allow read, create, update, delete: if isPlatformAdmin()
+          || isTenantOwner(tenantId);
+      }
+
+      match /{collectionId}/{documentId} {
+        // The legacy staff roster contains staff identity and access records;
+        // keep its migration read restricted to the gym owner/admin.
+        allow read: if collectionId == 'staff_accounts'
+          && (isPlatformAdmin() || isLegacyTenantOwner(tenantId));
+        allow read: if collectionId in [
+          'gym_profile', 'plans', 'members', 'payments',
+          'membership_history', 'attendance', 'reminder_rules', 'settings',
+          'reports', 'payment_reports'
+        ] && (isPlatformAdmin()
+          || (gymAccessEnabled(tenantId)
+            && (isTenantMember(tenantId) || isLegacyTenantOwner(tenantId))));
+        allow create, update: if collectionId in [
+          'gym_profile', 'plans', 'members', 'payments',
+          'membership_history', 'attendance', 'reminder_rules', 'settings',
+          'reports', 'payment_reports'
+        ] && (isPlatformAdmin()
+          || (gymAccessEnabled(tenantId)
+            && (isTenantOwner(tenantId)
+              || isLegacyTenantOwner(tenantId)
+              || (collectionId == 'attendance' && isTenantStaff(tenantId)))));
+        allow delete: if collectionId in [
+          'gym_profile', 'plans', 'members', 'payments',
+          'membership_history', 'attendance', 'reminder_rules', 'settings',
+          'reports', 'payment_reports'
+        ] && (isPlatformAdmin()
+          || (gymAccessEnabled(tenantId)
+            && (isTenantOwner(tenantId) || isLegacyTenantOwner(tenantId))));
+      }
+    }
+
+    match /subscription_payment_submissions/{submissionId} {
+      allow get: if isPlatformAdmin()
+        || (signedIn() && (
+          !exists(/databases/$(database)/documents/subscription_payment_submissions/$(submissionId))
+          || resource.data.ownerUid == request.auth.uid
+        ));
+      allow list: if isPlatformAdmin()
+        || (signedIn() && resource.data.ownerUid == request.auth.uid);
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly([
+          'tenantId', 'gymName', 'gymPhone', 'ownerUid', 'ownerName', 'ownerEmail',
+          'package', 'cycle', 'amountMinor', 'currency', 'transactionId',
+          'paymentMethod', 'status', 'createdAt'
+        ])
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.ownerEmail is string
+        && request.resource.data.ownerEmail.size() <= 254
+        && request.resource.data.package == 'Growth'
+        && request.resource.data.cycle in ['monthly', 'yearly']
+        && request.resource.data.amountMinor == (request.resource.data.cycle == 'monthly' ? 49900 : 499000)
+        && request.resource.data.currency == 'INR'
+        && request.resource.data.paymentMethod == 'UPI'
+        && request.resource.data.status == 'pending'
+        && request.resource.data.transactionId is string
+        && request.resource.data.transactionId.matches('^[A-Za-z0-9._/-]{6,128}$')
+        && request.resource.data.createdAt == request.time
+        && (isTenantOwner(request.resource.data.tenantId)
+          || isGymOwner(request.resource.data.tenantId));
+      allow update, delete: if isPlatformAdmin();
+    }
+
+    match /platform_packages/{packageId} {
+      allow read: if signedIn();
+      allow write: if isPlatformAdmin();
+    }
+
+    match /platform_settings/{docId} {
+      allow read: if signedIn();
+      allow write: if isPlatformAdmin();
+    }
+
+    match /usernames/{username} {
+      allow get: if true;
+      allow create, update: if signedIn()
+        && request.resource.data.keys().hasOnly([
+          'email', 'username', 'name', 'tenantId', 'role', 'uid', 'pinSalt', 'pinHash', 'updatedAt'
+        ])
+        && request.resource.data.email is string
+        && request.resource.data.username == username;
+      allow list, delete: if false;
+    }
+
+    match /gyms/{gymId}/public_checkins/{requestId} {
+      allow get: if true;
+      allow create: if request.resource.data.keys().hasOnly([
+          'gymId', 'identifier', 'action', 'date', 'time', 'processed', 'createdAt'
+        ])
+        && request.resource.data.gymId == gymId
+        && request.resource.data.identifier is string
+        && request.resource.data.identifier.size() >= 1
+        && request.resource.data.identifier.size() <= 64
+        && request.resource.data.action in ['checkin', 'checkout']
+        && request.resource.data.date is string
+        && request.resource.data.date.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && request.resource.data.time is string
+        && request.resource.data.time.matches('^\\d{2}:\\d{2}(:\\d{2})?$')
+        && request.resource.data.processed == false
+        && request.resource.data.createdAt == request.time;
+      allow list, update, delete: if isGymMember(gymId) || isPlatformAdmin();
+    }
+
+    // Read-only bridge for moving older root-level documents into the new
+    // gym-owned hierarchy. Only documents carrying a gym identifier are
+    // visible, and only to that gym's active owner.
+    match /{legacyCollection}/{documentId} {
+      allow read: if legacyCollection in [
+        'attendance', 'members', 'payments', 'payment_report',
+        'attendance_report', 'memberships', 'staff_accounts'
+      ] && isLegacyGymRecord();
+    }
+
+    // Unscoped legacy collections are intentionally closed to client access.
+    // New operating records live under gyms/{gymId}/gym_owners/{ownerUid}.
+    // Legacy tenant records remain readable during owner-initiated migration.
+    // Payment reference metadata is stored in its separate admin queue.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

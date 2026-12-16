@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#101a2c" />
+    <meta name="description" content="GymPulse platform operations console" />
+    <title>GymPulse | Platform operations</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="access-controls.css" />
+  </head>
+  <body>
+    <section id="login-view" class="login-screen">
+      <div class="login-layout">
+        <aside class="login-story">
+          <a class="brand brand-light" href="#" aria-label="GymPulse home">
+            <span class="brand-mark">G</span><span>GymPulse<small>PLATFORM OPERATIONS</small></span>
+          </a>
+          <div class="login-story-copy">
+            <span class="eyebrow eyebrow-lime">A CLEAR VIEW OF EVERY WORKSPACE</span>
+            <h1>Run your platform<br /><span>with confidence.</span></h1>
+            <p>Review payments, support gym owners, and keep every account moving from one secure workspace.</p>
+          </div>
+          <div class="login-visual" aria-hidden="true">
+            <div class="visual-topline"><span>MADE FOR HEALTHY OPERATIONS</span><span class="live-dot"></span></div>
+            <div class="visual-bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+            <div class="visual-footer"><span>Payments · Access · Support</span><strong>One clear view</strong></div>
+          </div>
+          <div class="login-story-foot"><span class="security-icon" aria-hidden="true">✓</span> Verified administrator access</div>
+        </aside>
+
+        <main class="login-main">
+          <div class="login-card">
+            <div class="login-lock" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none"><path d="M7 10V7a5 5 0 0 1 10 0v3M6 10h12v10H6z"/><path d="M12 14v2"/></svg>
+            </div>
+            <div class="eyebrow">SECURE ADMIN SIGN-IN</div>
+            <h2>Welcome back</h2>
+            <p class="muted">Sign in with your verified platform administrator account.</p>
+            <form id="login-form" class="form">
+              <label for="email">Email address</label>
+              <input id="email" type="email" autocomplete="username" maxlength="254" placeholder="admin@company.com" required />
+              <div class="password-label"><label for="password">Password</label><button id="forgot-password" class="text-button" type="button">Forgot password?</button></div>
+              <div class="password-input"><input id="password" type="password" autocomplete="current-password" maxlength="128" placeholder="Enter your password" required /><button id="toggle-password" class="password-toggle" type="button" aria-label="Show password" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M2.5 12s3.4-6 9.5-6 9.5 6 9.5 6-3.4 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.5"/></svg></button></div>
+              <button class="button button-primary login-submit" type="submit"><span>Sign in securely</span><span aria-hidden="true">→</span></button>
+            </form>
+            <button id="resend-verification" class="button button-quiet hidden" type="button">Resend verification email</button>
+            <div id="login-error" class="notice hidden" role="alert"></div>
+            <div id="login-info" class="notice notice-info hidden" role="status" aria-live="polite"></div>
+            <div class="login-footnote"><span class="mini-shield" aria-hidden="true">✓</span><span>Protected by Firebase Authentication<br />Session access is limited to verified administrators.</span></div>
+          </div>
+          <footer class="login-copyright">© <span id="copyright-year"></span> GymPulse Platform</footer>
+        </main>
+      </div>
+    </section>
+
+    <div id="dashboard-view" class="dashboard-shell hidden">
+      <aside class="sidebar" id="sidebar">
+        <a class="brand brand-light sidebar-brand" href="#overview" aria-label="GymPulse platform overview">
+          <span class="brand-mark">G</span><span>GymPulse<small>PLATFORM ADMIN</small></span>
+        </a>
+        <div class="sidebar-label">WORKSPACE</div>
+        <nav class="side-nav" aria-label="Platform sections">
+          <button class="nav-link active" type="button" data-view="overview"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg></span><span>Overview</span></button>
+          <button class="nav-link" type="button" data-view="payments"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18M7 15h4"/></svg></span><span>Payments</span><span id="nav-pending-count" class="nav-count">0</span></button>
+          <button class="nav-link" type="button" data-view="gyms"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none"><path d="M3 21h18M5 21V8l7-4 7 4v13M9 21v-6h6v6M9 10h.01M15 10h.01"/></svg></span><span>Gym workspaces</span></button>
+          <button class="nav-link" type="button" data-view="packages"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none"><path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5v-9Z"/><path d="m4.5 7.8 7.5 4.3 7.5-4.3M12 12v9M8 5.3l8 4.5"/></svg></span><span>Packages</span></button>
+        </nav>
+        <div class="sidebar-spacer"></div>
+        <div class="sidebar-security"><span class="security-orb"><svg viewBox="0 0 24 24" fill="none"><path d="m12 3 7 3v5c0 4.6-2.8 8-7 10-4.2-2-7-5.4-7-10V6l7-3Z"/><path d="m9 12 2 2 4-4"/></svg></span><div><strong>Protected workspace</strong><span>Verified session active</span></div></div>
+        <div class="sidebar-footer"><img src="techgajana_logo_light.png" alt="TechGajana" /><span>Platform operations</span></div>
+      </aside>
+
+      <main class="main-shell">
+        <header class="topbar">
+          <div class="mobile-brand brand"><span class="brand-mark">G</span><span>GymPulse<small>ADMIN</small></span></div>
+          <div class="topbar-search"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5"/></svg><input id="admin-search" type="search" placeholder="Search gyms, owners, transactions…" aria-label="Search gyms, owners, and payments" autocomplete="off" /><kbd>Ctrl K</kbd><button id="clear-admin-search" type="button" class="search-clear hidden" aria-label="Clear search">×</button></div>
+          <div class="topbar-actions"><span id="connection-state" class="connection-state"><i></i><span>Online</span></span><span class="topbar-divider"></span><div class="admin-identity"><span class="admin-avatar" aria-hidden="true">A</span><span><strong id="admin-email">Administrator</strong><small>Verified account</small></span></div><button id="signout" class="button button-quiet signout-button" type="button"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M10 17l5-5-5-5M15 12H3M13 4h5a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-5"/></svg><span>Sign out</span></button></div>
+        </header>
+
+        <div class="content-shell">
+          <div class="page-titlebar"><div><div id="page-eyebrow" class="eyebrow">PLATFORM OVERVIEW</div><h1 id="page-title">Good to see you</h1><p id="page-description" class="muted">Here’s what needs your attention across GymPulse.</p></div><div class="page-title-actions"><span id="last-updated" class="last-updated">Waiting for live data</span><button id="refresh" class="button button-secondary" type="button"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.5 9a7 7 0 0 1 11.9-2L20 12M4 12l2.6 5a7 7 0 0 0 11.9-2"/></svg><span>Refresh</span></button></div></div>
+          <div id="global-error" class="notice hidden" role="alert"></div>
+
+          <section id="overview-view" class="page-view">
+            <div class="overview-banner"><div class="banner-copy"><span class="eyebrow eyebrow-lime">GYMPULSE CONTROL ROOM</span><h2>Every gym, in rhythm.</h2><p>Keep payments moving and give every gym workspace the attention it needs.</p><button class="button banner-button" type="button" data-open-view="payments">Review payment queue <span aria-hidden="true">→</span></button></div><div class="banner-graphic" aria-hidden="true"><div class="graphic-ring ring-one"></div><div class="graphic-ring ring-two"></div><div class="graphic-core"><span>G</span><small>PULSE</small></div><i class="orbit-dot dot-one"></i><i class="orbit-dot dot-two"></i><i class="orbit-dot dot-three"></i></div></div>
+            <div class="stats overview-stats">
+              <article class="stat stat-pending"><div class="stat-icon"><svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></div><div class="stat-copy"><span>Pending review</span><strong id="pending-count">—</strong><small>In latest 100 records</small></div><button type="button" class="stat-link" data-open-view="payments" data-status="pending" aria-label="Show pending payments">→</button></article>
+              <article class="stat stat-approved"><div class="stat-icon"><svg viewBox="0 0 24 24" fill="none"><path d="M20 11.1V12a8 8 0 1 1-4.7-7.3"/><path d="m8.5 11.5 3 3L21 5"/></svg></div><div class="stat-copy"><span>Approved</span><strong id="approved-count">—</strong><small>Payment decisions</small></div></article>
+              <article class="stat stat-rejected"><div class="stat-icon"><svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/></svg></div><div class="stat-copy"><span>Rejected</span><strong id="rejected-count">—</strong><small>Payment decisions</small></div></article>
+              <article class="stat stat-workspaces"><div class="stat-icon"><svg viewBox="0 0 24 24" fill="none"><path d="M3 21h18M5 21V8l7-4 7 4v13M9 21v-6h6v6M9 10h.01M15 10h.01"/></svg></div><div class="stat-copy"><span>Gym workspaces</span><strong id="gym-count">—</strong><small>Up to 100 loaded</small></div><button type="button" class="stat-link" data-open-view="gyms" aria-label="View gym workspaces">→</button></article>
+            </div>
+            <div class="overview-grid">
+              <section class="panel overview-queue"><div class="panel-heading"><div><div class="eyebrow">ACTION REQUIRED</div><h2>Payment review queue</h2><p class="muted"><span id="overview-pending-count">0</span> pending in the latest 100 submissions.</p></div><button id="overview-view-all" class="text-button" type="button" data-open-view="payments">View all <span aria-hidden="true">→</span></button></div><div id="overview-pending-list" class="overview-pending-list"><div class="empty-state"><span class="empty-state-icon">✓</span><strong>All caught up</strong><span>New payment reviews will appear here.</span></div></div></section>
+              <aside class="panel operations-panel"><div class="panel-heading"><div><div class="eyebrow">QUICK ACCESS</div><h2>Platform operations</h2></div></div><button class="operation-link" type="button" data-open-view="gyms"><span class="operation-icon icon-violet"><svg viewBox="0 0 24 24" fill="none"><path d="M3 21h18M5 21V8l7-4 7 4v13M9 21v-6h6v6"/></svg></span><span><strong>Manage workspaces</strong><small>Access, imports and account details</small></span><b>→</b></button><button class="operation-link" type="button" data-open-view="packages"><span class="operation-icon icon-lime"><svg viewBox="0 0 24 24" fill="none"><path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5v-9Z"/><path d="m4.5 7.8 7.5 4.3 7.5-4.3M12 12v9"/></svg></span><span><strong>Plans &amp; payment details</strong><small>Packages and subscription QR</small></span><b>→</b></button><div class="security-reminder"><span class="mini-shield" aria-hidden="true">✓</span><p><strong>Secure admin session</strong><span>Access is tied to your verified account and protected by Firebase rules.</span></p></div></aside>
+            </div>
+            <section class="panel device-alert-panel"><div class="panel-heading"><div><div class="eyebrow">LOGIN SECURITY</div><h2>Device limit alerts</h2><p class="muted">A fourth device pauses gym access. Reset devices here to restore access.</p></div><span id="device-alert-count" class="result-count">Live</span></div><div id="device-alert-list" class="device-alert-list"><div class="empty-state"><span>Loading alerts…</span></div></div></section>
+          </section>
+
+          <section id="payments-view" class="page-view hidden">
+            <section class="payments-toolbar"><div class="toolbar-copy"><span class="eyebrow">PAYMENT OPERATIONS</span><h2>Submission review</h2><p class="muted">Confirm every UPI reference against your receiving account.</p></div><div class="toolbar-controls"><label class="filter-control"><span>Status</span><select id="status-filter" aria-label="Filter payments by status"><option value="all">All statuses</option><option value="pending">Pending</option><option value="approved">Approved</option><option value="rejected">Rejected</option></select></label><label class="filter-control"><span>Created on</span><input id="admin-date" type="date" aria-label="Filter payments by date" /></label><button id="clear-payment-filters" class="button button-quiet" type="button">Reset</button><button id="export-submissions" class="button button-secondary" type="button"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 17v3h14v-3"/></svg><span>Export CSV</span></button></div></section>
+            <div class="workspace"><section class="list-panel panel"><div class="panel-head"><div><h2>Recent submissions</h2><span id="submission-result-count" class="result-count">Latest 100</span></div><span class="live-label"><i></i> Live</span></div><div id="submission-list" class="submission-list"><div class="empty">Loading submissions…</div></div></section><section id="detail-panel" class="detail-panel panel"><div class="detail-empty"><div class="empty-icon"><svg viewBox="0 0 24 24" fill="none"><path d="M7 3h7l5 5v13H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z"/><path d="M14 3v6h5M9 14h6m-6 4h6"/></svg></div><h2>Select a submission</h2><p class="muted">Payment and gym owner details will appear here.</p></div></section></div>
+          </section>
+
+          <section id="gyms-view" class="page-view hidden">
+            <section class="directory-panel panel"><div class="panel-head directory-heading"><div><span class="eyebrow">GYM NETWORK</span><h2>Gym workspaces</h2><p class="muted">Review account status, manage access, and import member rosters.</p></div><div class="directory-actions"><span id="gym-result-count" class="result-count">— workspaces</span><a class="button button-quiet" href="members_import_template.xlsx" download="gympulse-members-template.xlsx">Download Excel template</a><button id="refresh-gyms" class="button button-secondary" type="button"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.5 9a7 7 0 0 1 11.9-2L20 12M4 12l2.6 5a7 7 0 0 0 11.9-2"/></svg><span>Refresh gyms</span></button></div></div><div class="gym-import-hint"><span class="hint-icon">i</span><span><strong>Member import format</strong> Excel (.xlsx / .xls) or CSV needs <code>name</code>, <code>phone</code>, <code>join_date</code>, <code>due_date</code>, and either <code>plan_name</code> or <code>plan_id</code>. Optional: <code>id</code>/<code>member_code</code>, <code>address</code>, <code>discount</code>. Dates use YYYY-MM-DD.</span></div><div id="gym-list" class="gym-list"><div class="empty">Loading gym accounts…</div></div></section>
+          </section>
+
+          <section id="packages-view" class="page-view hidden">
+            <section class="directory-panel panel packages-panel"><div class="panel-head directory-heading"><div><span class="eyebrow">PRODUCT &amp; BILLING</span><h2>Plans and payment details</h2><p class="muted">Manage packages displayed to gym owners and update the subscription payment account.</p></div><button id="new-package-btn" class="button button-primary" type="button"><span aria-hidden="true">+</span> New package</button></div><div class="packages-grid">
+              <form id="package-form" class="package-form"><input id="pkg-id" type="hidden" value="" /><div class="package-form-head"><div><div class="eyebrow">PACKAGE EDITOR</div><h3 id="pkg-form-title">Create a package</h3></div><button id="pkg-reset" class="button button-quiet" type="button">Reset</button></div>
+                <div class="package-form-row"><label>Package name<input id="pkg-name" type="text" maxlength="60" placeholder="e.g. Growth" required /></label><label>Capacity<input id="pkg-capacity" type="text" maxlength="120" placeholder="Up to 500 members · 5 staff" required /></label></div>
+                <div class="package-form-row"><label>Monthly price (₹)<input id="pkg-monthly" type="number" min="0" max="10000000" step="1" placeholder="499" required /></label><label>Annual price (₹)<input id="pkg-annual" type="number" min="0" max="100000000" step="1" placeholder="4990" required /></label></div>
+                <label>Description<textarea id="pkg-description" rows="2" maxlength="500" placeholder="Short summary of what this package includes"></textarea></label><label>Included features<textarea id="pkg-features" rows="5" maxlength="2000" placeholder="One feature per line"></textarea></label>
+                <div class="package-form-checks"><label class="pkg-check"><input id="pkg-featured" type="checkbox" /> Highlight as featured</label><label class="pkg-check"><input id="pkg-active" type="checkbox" checked /> Available in app</label></div>
+                <div class="package-form-actions"><button class="button button-primary" type="submit" id="pkg-submit-btn">Save package</button><span id="pkg-status" class="gym-import-status" role="status" aria-live="polite"></span></div>
+              </form>
+              <div class="package-list-col"><div class="subsection-heading"><div><div class="eyebrow">LIVE CATALOG</div><h3>Current packages</h3></div><span id="package-count" class="result-count">—</span></div><div id="package-list" class="package-list"><div class="empty">Loading packages…</div></div>
+                <form id="payment-qr-form" class="package-form payment-qr-form"><div class="package-form-head"><div><div class="eyebrow">PAYMENT SETUP</div><h3>Subscription UPI account</h3></div><span class="secure-label"><span>✓</span> Admin only</span></div><div class="package-form-row"><label>UPI ID<input id="qr-upi-id" type="text" maxlength="100" placeholder="payments@bank" required /></label><label>Payee name<input id="qr-payee-name" type="text" maxlength="120" placeholder="GymPulse" required /></label></div><div class="package-form-actions"><button class="button button-secondary" type="submit">Save payment details</button><span id="qr-status" class="gym-import-status" role="status" aria-live="polite"></span></div></form>
+              </div>
+            </div></section>
+          </section>
+        </div>
+        <footer class="main-footer"><span>GymPulse Platform</span><span>Secure operations console · <span id="footer-year"></span></span></footer>
+      </main>
+    </div>
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

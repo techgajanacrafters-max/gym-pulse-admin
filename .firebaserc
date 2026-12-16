@@ -1,0 +1,15 @@
+{
+  "projects": {
+    "default": "gympulse-cloud-2026-11"
+  },
+  "targets": {
+    "gympulse-cloud-2026-11": {
+      "hosting": {
+        "gympulse-app": [
+          "gympulse-app-292015937239"
+        ]
+      }
+    }
+  },
+  "etags": {}
+}

@@ -1,0 +1,65 @@
+{
+  "projectId": "gympulse-cloud-2026-11",
+  "database": "(default)",
+  "note": "Canonical Firestore data lives in gyms/{gymId} and its gym_owners/{ownerUid} subtree. The 12 gym workspaces with verifiable ownership were copied from tg-fitness-7bb0c into gympulse-cloud-2026-11 on 2026-11-13; the source project remains untouched as a backup. Unscoped legacy rows were not copied.",
+  "gymPath": "gyms/{gymId}",
+  "ownerPath": "gyms/{gymId}/gym_owners/{ownerUid}",
+  "ownerFields": {
+    "role": "OWNER",
+    "active": "boolean",
+    "name": "string",
+    "email": "string (optional)",
+    "joinedAt": "timestamp"
+  },
+  "gymFields": {
+    "name": "string",
+    "ownerUid": "Firebase Auth UID",
+    "ownerName": "string (gym owner display name)",
+    "createdAt": "timestamp",
+    "trialStartedAt": "timestamp",
+    "trialEndsAt": "timestamp",
+    "subscription": "short summary; detailed entitlement is under gym_owners/{ownerUid}/subscriptions/current",
+    "schemaVersion": "integer"
+  },
+  "ownerCollections": {
+    "members": "Member profiles; photos are not stored in Firestore.",
+    "attendance": "Check-in records; retain as needed for reports.",
+    "payments": "Member fee receipts and transaction metadata.",
+    "payment_reports": "Optional monthly aggregate summaries; derive from payments when possible to avoid duplicate storage.",
+    "membership_history": "Member plan changes and renewals.",
+    "plans": "Gym membership plan definitions.",
+    "staffs": "Staff records and access state.",
+    "subscriptions": {
+      "current": "GymPulse Growth entitlement managed by the platform admin."
+    },
+    "reminder_rules": "Reminder settings.",
+    "settings": "Gym settings keyed by setting name.",
+    "reports": "Optional saved report snapshots; do not duplicate source records.",
+    "_meta": {
+      "sync": "Initial sync marker and schema version.",
+      "migration": "Non-sensitive marker for legacy migration progress."
+    }
+  },
+  "userIndexPath": "users/{uid}/gyms/{gymId}",
+  "platformCollections": {
+    "platform_admins/{uid}": "Reserved legacy collection; it does not grant admin access. The admin website and Firestore rules allow only the configured, verified administrator email.",
+    "subscription_payment_submissions/{submissionId}": "Admin review queue; one document per payment reference."
+  },
+  "derivedData": {
+    "fees_and_dues": "Compute from members.due_date and payments; avoid a second copy of balances.",
+    "dashboard_summary": "Compute or cache only short-lived aggregates; do not duplicate member/payment rows."
+  },
+  "legacyPaths": {
+    "tenants/{tenantId}": "Legacy source path in tg-fitness-7bb0c; scoped records were copied to the matching GymPulse Cloud gym. The source project remains unchanged as a backup.",
+    "tenantTaggedRootCollections": {
+      "members": "Copied to the matching gym owner's members collection when tenantId, tenant_id, gymId, or gym_id matches.",
+      "attendance": "Copied to the matching gym owner's attendance collection.",
+      "payments": "Copied to the matching gym owner's payments collection.",
+      "payment_report": "Copied to payment_reports.",
+      "attendance_report": "Copied to reports.",
+      "staff_accounts": "Copied to staffs; membership role records are imported only when their role is STAFF.",
+      "memberships": "STAFF access records move to staffs; member-linked records move to membership_history."
+    },
+    "unscopedRootCollections": "Rows without a verifiable gym identifier remain in tg-fitness-7bb0c and were not copied. Derived dashboard_summary and fees_and_dues are not copied. gym_subscriptions was not imported into the admin-managed subscriptions path."
+  }
+}

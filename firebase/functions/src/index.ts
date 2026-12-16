@@ -1,0 +1,1042 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { initializeApp } from 'firebase-admin/app';
+import { getAuth, type UserRecord } from 'firebase-admin/auth';
+import { FieldValue, getFirestore, type DocumentReference } from 'firebase-admin/firestore';
+import { getMessaging } from 'firebase-admin/messaging';
+import { getStorage } from 'firebase-admin/storage';
+import { HttpsError, onCall, onRequest } from 'firebase-functions/v2/https';
+import { defineSecret } from 'firebase-functions/params';
+import { onSchedule } from 'firebase-functions/v2/scheduler';
+import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+
+initializeApp();
+const db = getFirestore();
+const auth = getAuth();
+const storage = getStorage();
+const r2AccountId = defineSecret('R2_ACCOUNT_ID');
+const r2AccessKeyId = defineSecret('R2_ACCESS_KEY_ID');
+const r2SecretAccessKey = defineSecret('R2_SECRET_ACCESS_KEY');
+const r2Bucket = 'gympulse';
+
+function r2Client(): S3Client {
+  return new S3Client({
+    region: 'auto',
+    endpoint: `https://${r2AccountId.value()}.r2.cloudflarestorage.com`,
+    credentials: {
+      accessKeyId: r2AccessKeyId.value(),
+      secretAccessKey: r2SecretAccessKey.value(),
+    },
+  });
+}
+
+const packageLimits = {
+  Growth: { monthly: 499, yearly: 4990, members: 500, staff: 5 },
+} as const;
+
+type PackageName = keyof typeof packageLimits;
+
+function requireString(value: unknown, name: string): string {
+  if (typeof value !== 'string' || value.trim().length < 2) {
+    throw new HttpsError('invalid-argument', `Invalid ${name}.`);
+  }
+  return value.trim();
+}
+
+export const createGym = onCall(async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError('unauthenticated', 'Sign in to continue.');
+  const name = requireString(request.data?.name, 'gym name');
+  const ownerName = typeof request.data?.ownerName === 'string'
+    ? request.data.ownerName.trim().slice(0, 100)
+    : '';
+  const requestedPackage = typeof request.data?.package === 'string'
+    ? request.data.package as PackageName
+    : 'Growth';
+  if (!Object.hasOwn(packageLimits, requestedPackage)) {
+    throw new HttpsError('invalid-argument', 'Choose an available GymPulse package.');
+  }
+  const workspaceId = requireString(request.data?.workspaceId, 'workspace');
+  if (!/^[A-Za-z0-9_-]{1,80}$/.test(workspaceId)) {
+    throw new HttpsError('invalid-argument', 'Invalid workspace identifier.');
+  }
+  const gymMappings = db.collection(`users/${uid}/gyms`);
+  const existing = await gymMappings
+    .where('workspaceId', '==', workspaceId)
+    .limit(1)
+    .get();
+  if (!existing.empty) return { tenantId: existing.docs[0].data().tenantId };
+  const tenantId = randomUUID();
+  const tenant = db.doc(`gyms/${tenantId}`);
+  const userGym = db.doc(`users/${uid}/gyms/${tenantId}`);
+  const membership = tenant.collection('gym_owners').doc(uid);
+  const now = FieldValue.serverTimestamp();
+
+  await db.runTransaction(async (transaction) => {
+    transaction.create(tenant, {
+      name,
+      ownerUid: uid,
+      ownerName: ownerName || name,
+      schemaVersion: 2,
+      createdAt: now,
+      trialStartedAt: now,
+      trialEndsAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      subscription: { status: 'trial', package: requestedPackage },
+    });
+    transaction.create(membership, {
+      role: 'OWNER',
+      active: true,
+      name: ownerName || name,
+      joinedAt: now,
+    });
+    transaction.set(userGym, {
+      tenantId,
+      workspaceId,
+      name,
+      userName: ownerName || name,
+      role: 'OWNER',
+      joinedAt: now,
+    });
+  });
+  return { tenantId };
+});
+
+const maxLoginDevices = 3;
+const platformAdminEmail = 'techgajana@gmail.com';
+
+async function loginDeviceTenantAccess(tenantId: string, uid: string, email: string) {
+  const gym = db.doc(`gyms/${tenantId}`);
+  const gymSnapshot = await gym.get();
+  if (gymSnapshot.exists) {
+    const access = await webReminderTenantAccess(tenantId, uid, email);
+    const snapshot = await access.gym.get();
+    return {
+      tenantId,
+      ref: access.gym,
+      targetCollection: 'gyms',
+      name: String(snapshot.data()?.name ?? 'GymPulse gym'),
+      control: snapshot.data()?.adminControl ?? {},
+    };
+  }
+  const tenant = db.doc(`tenants/${tenantId}`);
+  const [tenantSnapshot, membership] = await Promise.all([
+    tenant.get(),
+    tenant.collection('memberships').doc(uid).get(),
+  ]);
+  const row = tenantSnapshot.data();
+  const profile = membership.data();
+  const role = String(profile?.role ?? '').toUpperCase();
+  if (!tenantSnapshot.exists || !row || !profile?.active ||
+      !['OWNER', 'STAFF'].includes(role) ||
+      (role === 'OWNER' && row.ownerUid !== uid)) {
+    throw new HttpsError('permission-denied', 'This account is not an active member of the gym.');
+  }
+  return {
+    tenantId,
+    ref: tenant,
+    targetCollection: 'tenants',
+    name: String(row.name ?? 'GymPulse gym'),
+    control: row.adminControl ?? {},
+  };
+}
+
+export const registerLoginDevice = onCall(async (request) => {
+  const uid = request.auth?.uid;
+  const email = request.auth?.token.email;
+  if (!uid || typeof email !== 'string' || !email.trim()) {
+    throw new HttpsError('unauthenticated', 'Sign in with your gym email first.');
+  }
+  const deviceId = request.data?.deviceId;
+  if (typeof deviceId !== 'string' || !/^[A-Za-z0-9_-]{16,80}$/.test(deviceId)) {
+    throw new HttpsError('invalid-argument', 'Invalid device identifier.');
+  }
+  const platformValue = request.data?.platform;
+  const allowedPlatforms = new Set(['web', 'android', 'windows', 'ios', 'macos', 'linux']);
+  const platform = typeof platformValue === 'string' && allowedPlatforms.has(platformValue)
+    ? platformValue
+    : 'unknown';
+  const requestedTenantIds = request.data?.tenantIds;
+  if (!Array.isArray(requestedTenantIds) || requestedTenantIds.length > 30 ||
+      requestedTenantIds.some((value) => typeof value !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(value))) {
+    throw new HttpsError('invalid-argument', 'Invalid gym access list.');
+  }
+  let tenantIds = [...new Set(requestedTenantIds as string[])];
+  if (tenantIds.length === 0) {
+    const mappings = await db.collection(`users/${uid}/gyms`).limit(30).get();
+    tenantIds = [...new Set(mappings.docs.map((item) =>
+      String(item.data().tenantId ?? item.id),
+    ))];
+  }
+  const authorizedGyms = await Promise.all(tenantIds.map(async (tenantId) => {
+    return loginDeviceTenantAccess(tenantId, uid, email.toLowerCase());
+  }));
+
+  const deviceCollection = db.collection('login_devices').doc(uid).collection('devices');
+  const deviceRef = deviceCollection.doc(deviceId);
+  const deviceState = await db.runTransaction(async (transaction) => {
+    const [knownDevice, devices] = await Promise.all([
+      transaction.get(deviceRef),
+      transaction.get(deviceCollection),
+    ]);
+    if (knownDevice.exists) {
+      transaction.update(deviceRef, {
+        email: email.toLowerCase(),
+        platform,
+        lastSeenAt: FieldValue.serverTimestamp(),
+      });
+      return { allowed: true, count: devices.size };
+    }
+    if (devices.size >= maxLoginDevices) {
+      return { allowed: false, count: devices.size };
+    }
+    transaction.create(deviceRef, {
+      email: email.toLowerCase(),
+      platform,
+      firstSeenAt: FieldValue.serverTimestamp(),
+      lastSeenAt: FieldValue.serverTimestamp(),
+    });
+    return { allowed: true, count: devices.size + 1 };
+  });
+  if (deviceState.allowed) return { allowed: true, deviceLimit: maxLoginDevices };
+
+  const alertRef = db.collection('platform_alerts').doc(`device-limit-${uid}`);
+  const oldAlert = await alertRef.get();
+  const previousControls = oldAlert.data()?.status === 'open' && Array.isArray(oldAlert.data()?.previousControls)
+    ? oldAlert.data()!.previousControls
+    : authorizedGyms.map(({ tenantId, targetCollection, control }) => ({ tenantId, targetCollection, control }));
+  const batch = db.batch();
+  for (const gym of authorizedGyms) {
+    const oldStatus = String((gym.control as Record<string, unknown>).status ?? 'active');
+    if (oldStatus !== 'stopped') {
+      batch.update(gym.ref, {
+        'adminControl.status': 'paused',
+        'adminControl.message': `Access paused automatically: this email tried to sign in from a fourth device. The limit is ${maxLoginDevices} devices per email. Contact GymPulse support to review registered devices.`,
+        'adminControl.reason': 'device_limit_exceeded',
+        'adminControl.deviceLimit': maxLoginDevices,
+        'adminControl.pausedUid': uid,
+        'adminControl.updatedAt': FieldValue.serverTimestamp(),
+      });
+    }
+  }
+  batch.set(alertRef, {
+    type: 'login_device_limit_exceeded',
+    status: 'open',
+    uid,
+    email: email.toLowerCase(),
+    tenantIds: authorizedGyms.map((gym) => gym.tenantId),
+    gyms: authorizedGyms.map(({ tenantId, name }) => ({ tenantId, name })),
+    attemptedDeviceId: deviceId,
+    attemptedPlatform: platform,
+    deviceLimit: maxLoginDevices,
+    registeredDeviceCount: deviceState.count,
+    reason: `A fourth unique device attempted to sign in with ${email.toLowerCase()}. Access was paused automatically because the limit is ${maxLoginDevices} devices per email.`,
+    previousControls,
+    createdAt: FieldValue.serverTimestamp(),
+    lastAttemptAt: FieldValue.serverTimestamp(),
+    attemptCount: FieldValue.increment(1),
+  }, { merge: true });
+  await batch.commit();
+
+  throw new HttpsError(
+    'resource-exhausted',
+    `This email is already registered on ${deviceState.count} devices. Gym access has been paused and the superadmin has been notified. Contact GymPulse support to review the devices.`,
+  );
+});
+
+export const resetLoginDeviceLimit = onCall(async (request) => {
+  const caller = request.auth;
+  if (!caller || caller.token.email?.toLowerCase() !== platformAdminEmail ||
+      caller.token.email_verified !== true) {
+    throw new HttpsError('permission-denied', 'Only the verified platform superadmin can reset device access.');
+  }
+  const alertId = requireString(request.data?.alertId, 'device limit alert');
+  const alertRef = db.collection('platform_alerts').doc(alertId);
+  const alert = await alertRef.get();
+  if (!alert.exists || alert.data()?.type !== 'login_device_limit_exceeded' || alert.data()?.status !== 'open') {
+    throw new HttpsError('not-found', 'The open device limit alert could not be found.');
+  }
+  const data = alert.data()!;
+  const uid = String(data.uid ?? '');
+  if (!uid) throw new HttpsError('failed-precondition', 'The alert has no account identifier.');
+  const deviceRows = await db.collection(`login_devices/${uid}/devices`).get();
+  const previousControls = Array.isArray(data.previousControls) ? data.previousControls as Array<Record<string, unknown>> : [];
+  const gyms = await Promise.all(previousControls.map(async (entry) => {
+    const tenantId = typeof entry.tenantId === 'string' ? entry.tenantId : '';
+    if (!tenantId) return null;
+    const targetCollection = entry.targetCollection === 'tenants' ? 'tenants' : 'gyms';
+    return {
+      ref: db.doc(`${targetCollection}/${tenantId}`),
+      control: entry.control && typeof entry.control === 'object'
+        ? entry.control as Record<string, unknown>
+        : { status: 'active' },
+    };
+  }));
+  const batch = db.batch();
+  for (const device of deviceRows.docs) batch.delete(device.ref);
+  for (const gym of gyms) {
+    if (gym) batch.update(gym.ref, { adminControl: gym.control });
+  }
+  batch.update(alertRef, {
+    status: 'resolved',
+    resolvedAt: FieldValue.serverTimestamp(),
+    resolvedBy: caller.uid,
+  });
+  await batch.commit();
+  return { reset: true, removedDevices: deviceRows.size };
+});
+
+export const createStaffAccount = onCall(async (request) => {
+  const ownerUid = request.auth?.uid;
+  if (!ownerUid) throw new HttpsError('unauthenticated', 'Sign in as the gym owner.');
+  const tenantId = requireString(request.data?.tenantId, 'gym');
+  const name = requireString(request.data?.name, 'staff name');
+  const email = requireString(request.data?.email, 'staff email').toLowerCase();
+  const password = requireString(request.data?.password, 'staff password');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 8) {
+    throw new HttpsError('invalid-argument', 'Enter a valid email and a password of at least 8 characters.');
+  }
+  const tenantRef = db.doc(`gyms/${tenantId}`);
+  const ownerRef = tenantRef.collection('gym_owners').doc(ownerUid);
+  const [tenant, ownerMembership, staffRows] = await Promise.all([
+    tenantRef.get(),
+    ownerRef.get(),
+    ownerRef.collection('staffs').where('role', '==', 'STAFF').where('active', '==', true).get(),
+  ]);
+  if (!tenant.exists || ownerMembership.data()?.role !== 'OWNER' || ownerMembership.data()?.active !== true) {
+    throw new HttpsError('permission-denied', 'Only this gym owner can invite staff.');
+  }
+  const packageName = tenant.data()?.subscription?.package as PackageName | undefined;
+  const limit = packageLimits[packageName ?? 'Growth']?.staff ?? packageLimits.Growth.staff;
+  if (staffRows.size >= limit) {
+    throw new HttpsError('resource-exhausted', `The current package allows up to ${limit} staff accounts.`);
+  }
+
+  let staffUser: UserRecord | undefined;
+  try {
+    staffUser = await auth.createUser({ email, password, displayName: name, disabled: false });
+    const batch = db.batch();
+    batch.set(ownerRef.collection('staffs').doc(staffUser.uid), {
+      role: 'STAFF', active: true, name, email, joinedAt: FieldValue.serverTimestamp(),
+    });
+    batch.set(db.doc(`users/${staffUser.uid}/gyms/${tenantId}`), {
+      tenantId, name: tenant.data()?.name ?? 'Gym', userName: name,
+      role: 'STAFF', joinedAt: FieldValue.serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (error) {
+    if (staffUser) await auth.deleteUser(staffUser.uid).catch(() => undefined);
+    if (error instanceof HttpsError) throw error;
+    console.error('Staff account provisioning failed', error);
+    throw new HttpsError('already-exists', 'Could not create this staff account. Check whether the email is already in use.');
+  }
+  return { uid: staffUser.uid, email };
+});
+
+export const setStaffAccountActive = onCall(async (request) => {
+  const ownerUid = request.auth?.uid;
+  if (!ownerUid) throw new HttpsError('unauthenticated', 'Sign in as the gym owner.');
+  const tenantId = requireString(request.data?.tenantId, 'gym');
+  const staffUid = requireString(request.data?.staffUid, 'staff account');
+  const active = request.data?.active;
+  if (typeof active !== 'boolean') throw new HttpsError('invalid-argument', 'Choose whether the staff account is enabled.');
+  const tenantRef = db.doc(`gyms/${tenantId}`);
+  const ownerRef = tenantRef.collection('gym_owners').doc(ownerUid);
+  const [ownerMembership, staffMembership] = await Promise.all([
+    ownerRef.get(),
+    ownerRef.collection('staffs').doc(staffUid).get(),
+  ]);
+  if (ownerMembership.data()?.role !== 'OWNER' || ownerMembership.data()?.active !== true ||
+      staffMembership.data()?.role !== 'STAFF') {
+    throw new HttpsError('permission-denied', 'Only this gym owner can update this staff account.');
+  }
+  await staffMembership.ref.update({ active, updatedAt: FieldValue.serverTimestamp() });
+  if (!active) {
+    const subscriptions = await db.collection(`gyms/${tenantId}/web_push_subscriptions`)
+      .where('uid', '==', staffUid).get();
+    for (let start = 0; start < subscriptions.docs.length; start += 450) {
+      const batch = db.batch();
+      for (const subscription of subscriptions.docs.slice(start, start + 450)) {
+        batch.delete(subscription.ref);
+      }
+      await batch.commit();
+    }
+  }
+  return { active };
+});
+
+export const compactGymCloudData = onCall(async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError('unauthenticated', 'Sign in as the gym owner.');
+  const tenantId = requireString(request.data?.tenantId, 'gym');
+  const gym = db.doc(`gyms/${tenantId}`);
+  const ownerWorkspace = gym.collection('gym_owners').doc(uid);
+  const [gymSnapshot, ownerMembership] = await Promise.all([
+    gym.get(),
+    ownerWorkspace.get(),
+  ]);
+  if (!gymSnapshot.exists || gymSnapshot.data()?.ownerUid !== uid ||
+      ownerMembership.data()?.role !== 'OWNER' || ownerMembership.data()?.active !== true) {
+    throw new HttpsError('permission-denied', 'Only this gym owner can compact its cloud records.');
+  }
+
+  const marker = ownerWorkspace.collection('_meta').doc('data_minimized_v1');
+  if ((await marker.get()).data()?.completed === true) return { removed: 0 };
+
+  let removed = 0;
+  const removeDocs = async (refs: DocumentReference[]) => {
+    for (let start = 0; start < refs.length; start += 450) {
+      const batch = db.batch();
+      for (const ref of refs.slice(start, start + 450)) batch.delete(ref);
+      await batch.commit();
+      removed += Math.min(450, refs.length - start);
+    }
+  };
+  for (const collectionName of ['users', 'staff_accounts', 'notification_log']) {
+    const rows = await ownerWorkspace.collection(collectionName).get();
+    await removeDocs(rows.docs.map((row) => row.ref));
+  }
+
+  const globalStaff = new Map<string, DocumentReference>();
+  for (const field of ['tenantId', 'tenant_id']) {
+    const rows = await db.collection('staff_accounts').where(field, '==', tenantId).get();
+    for (const row of rows.docs) globalStaff.set(row.ref.path, row.ref);
+  }
+  const legacyStaff = await Promise.all([...globalStaff.values()].map((ref) => ref.get()));
+  for (let start = 0; start < legacyStaff.length; start += 200) {
+    const batch = db.batch();
+    for (const row of legacyStaff.slice(start, start + 200)) {
+      if (!row.exists) continue;
+      batch.set(ownerWorkspace.collection('staffs').doc(row.id), row.data() ?? {}, { merge: true });
+      batch.delete(row.ref);
+    }
+    await batch.commit();
+    removed += legacyStaff.slice(start, start + 200).filter((row) => row.exists).length;
+  }
+
+  const members = await ownerWorkspace.collection('members').get();
+  const legacyPhotoMembers = members.docs.filter((member) =>
+    member.data().photo_path != null || member.data().photo_url != null);
+  for (let start = 0; start < legacyPhotoMembers.length; start += 450) {
+    const batch = db.batch();
+    for (const member of legacyPhotoMembers.slice(start, start + 450)) {
+      batch.update(member.ref, {
+        photo_path: FieldValue.delete(),
+        photo_url: FieldValue.delete(),
+      });
+    }
+    await batch.commit();
+  }
+  const gymProfiles = await ownerWorkspace.collection('gym_profile').get();
+  const legacyLogos = gymProfiles.docs.filter((profile) => profile.data().logo_path != null);
+  for (let start = 0; start < legacyLogos.length; start += 450) {
+    const batch = db.batch();
+    for (const profile of legacyLogos.slice(start, start + 450)) {
+      batch.update(profile.ref, { logo_path: FieldValue.delete() });
+    }
+    await batch.commit();
+  }
+
+  const submissions = await db.collection('subscription_payment_submissions')
+    .where('tenantId', '==', tenantId).get();
+  const oldProofs = submissions.docs.filter((submission) => typeof submission.data().proofPath === 'string');
+  for (const submission of oldProofs) {
+    const proofPath = submission.data().proofPath;
+    if (typeof proofPath === 'string' && proofPath.startsWith(`subscription_proofs/${tenantId}/`)) {
+      try {
+        await storage.bucket().file(proofPath).delete({ ignoreNotFound: true });
+      } catch (error) {
+        console.warn('Could not remove an old subscription screenshot', error);
+      }
+    }
+  }
+  for (let start = 0; start < oldProofs.length; start += 450) {
+    const batch = db.batch();
+    for (const submission of oldProofs.slice(start, start + 450)) {
+      batch.update(submission.ref, {
+        proofPath: FieldValue.delete(),
+        proofMimeType: FieldValue.delete(),
+      });
+    }
+    await batch.commit();
+  }
+
+  await marker.set({ version: 1, completed: true, completedAt: FieldValue.serverTimestamp() });
+  return { removed };
+});
+
+const checkinOrigins = [
+  'https://gympulse-cloud-2026-11.web.app',
+  'https://gympulse-cloud-2026-11.firebaseapp.com',
+  'https://gympulse-app-292015937239.web.app',
+];
+const checkinRequests = new Map<string, { startedAt: number; count: number }>();
+
+export const memberWebAttendance = onRequest({ cors: checkinOrigins }, async (req, res) => {
+  try {
+    res.set('Cache-Control', 'no-store');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('Referrer-Policy', 'no-referrer');
+    if (req.method !== 'GET' && req.method !== 'POST') {
+      res.set('Allow', 'GET, POST, OPTIONS');
+      res.status(405).json({ ok: false, error: 'Method not allowed.' });
+      return;
+    }
+
+    const gymId = String(
+      req.method === 'GET' ? req.query.gym ?? '' : req.body?.gymId ?? '',
+    ).trim();
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(gymId)) {
+      res.status(400).json({ ok: false, error: 'Missing gym ID.' });
+      return;
+    }
+
+    if (req.method === 'POST') {
+      const forwardedFor = req.get('x-forwarded-for')?.split(',')[0]?.trim() ?? '';
+      const ipKey = forwardedFor || req.ip || 'unknown';
+      const nowMs = Date.now();
+      const previous = checkinRequests.get(ipKey);
+      const bucket = !previous || nowMs - previous.startedAt >= 60_000
+        ? { startedAt: nowMs, count: 0 }
+        : previous;
+      bucket.count += 1;
+      checkinRequests.set(ipKey, bucket);
+      if (bucket.count > 20) {
+        res.set('Retry-After', '60');
+        res.status(429).json({ ok: false, error: 'Too many attempts. Wait a minute and try again.' });
+        return;
+      }
+      if (checkinRequests.size > 10_000) {
+        for (const [key, value] of checkinRequests) {
+          if (nowMs - value.startedAt >= 60_000) checkinRequests.delete(key);
+        }
+      }
+    }
+
+    const gymSnap = await db.doc(`gyms/${gymId}`).get();
+    if (!gymSnap.exists) {
+      res.status(404).json({ ok: false, error: 'Gym workspace not found.' });
+      return;
+    }
+    const gymData = gymSnap.data() ?? {};
+    const ownerUid = String(gymData.ownerUid ?? '').trim();
+    const accessStatus = String(gymData.adminControl?.status ?? 'active').toLowerCase();
+    let gymName = String(gymData.name ?? 'GymPulse').trim();
+
+    if (ownerUid) {
+      try {
+        const profileSnap = await db
+          .doc(`gyms/${gymId}/gym_owners/${ownerUid}/gym_profile/1`)
+          .get();
+        const profileName = String(profileSnap.data()?.name ?? '').trim();
+        if (profileName && profileName.toLowerCase() !== 'gympulse gym') {
+          gymName = profileName;
+        }
+      } catch (_) {}
+    }
+
+    if (req.method === 'GET') {
+      res.json({ ok: true, gymName, accessStatus });
+      return;
+    }
+
+    if (accessStatus === 'paused' || accessStatus === 'stopped') {
+      res.status(403).json({
+        ok: false,
+        error: `This gym's access is currently ${accessStatus}.`,
+      });
+      return;
+    }
+    if (!ownerUid) {
+      res.status(400).json({ ok: false, error: 'Gym owner is not configured.' });
+      return;
+    }
+
+    const identifier = String(req.body?.identifier ?? '').trim();
+    const action = String(req.body?.action ?? '').trim().toLowerCase();
+    const timezoneOffsetMinutes = req.body?.timezoneOffsetMinutes;
+
+    if (!/^[A-Za-z0-9 +()._-]{1,64}$/.test(identifier)) {
+      res.status(400).json({ ok: false, error: 'Enter a valid Member ID or phone number.' });
+      return;
+    }
+    if (action !== 'checkin' && action !== 'checkout') {
+      res.status(400).json({ ok: false, error: 'Invalid action.' });
+      return;
+    }
+    if (typeof timezoneOffsetMinutes !== 'number' || !Number.isInteger(timezoneOffsetMinutes) ||
+        timezoneOffsetMinutes < -840 || timezoneOffsetMinutes > 840) {
+      res.status(400).json({ ok: false, error: 'Invalid device timezone.' });
+      return;
+    }
+
+    const ownerWorkspace = db.doc(`gyms/${gymId}/gym_owners/${ownerUid}`);
+    const membersSnap = await ownerWorkspace.collection('members').get();
+    const cleanLower = identifier.toLowerCase();
+    const digitsOnly = identifier.replace(/\D/g, '');
+
+    let matchedMember: Record<string, unknown> | null = null;
+    for (const mDoc of membersSnap.docs) {
+      const m = mDoc.data();
+      if (String(m.status ?? '').toUpperCase() === 'INACTIVE') continue;
+      const code = String(m.member_code ?? '').trim().toLowerCase();
+      const phone = String(m.phone ?? '').trim();
+      const phoneDigits = phone.replace(/\D/g, '');
+      const qrPayload = String(m.qr_payload ?? '').trim().toLowerCase();
+      if (
+        (code && code === cleanLower) ||
+        (qrPayload && qrPayload === cleanLower) ||
+        (digitsOnly.length >= 6 && phoneDigits === digitsOnly) ||
+        phone === identifier
+      ) {
+        matchedMember = { ...m, id: Number(m.id ?? mDoc.id) };
+        break;
+      }
+    }
+
+    if (!matchedMember) {
+      res.status(404).json({
+        ok: false,
+        error: 'Member not found. Check your Member ID or phone number.',
+      });
+      return;
+    }
+    if (String(matchedMember.status ?? '').toUpperCase() === 'FROZEN') {
+      res.status(403).json({
+        ok: false,
+        error: 'Membership is currently frozen. Contact the gym desk.',
+      });
+      return;
+    }
+
+    // Use server time, shifted by the kiosk's validated timezone offset, so
+    // members and the gym's local attendance day remain aligned.
+    const now = new Date(Date.now() - timezoneOffsetMinutes * 60_000);
+    const day = now.toISOString().slice(0, 10);
+    const stampIso = now.toISOString().slice(0, 19);
+
+    const memberId = Number(matchedMember.id);
+    const memberName = String(matchedMember.name ?? 'Member');
+    const memberCode = String(matchedMember.member_code ?? '');
+
+    const attendanceCol = ownerWorkspace.collection('attendance');
+    const existingSnap = await attendanceCol
+      .where('member_id', '==', memberId)
+      .get();
+
+    const dayDocs = existingSnap.docs
+      .filter((d) => String(d.data().check_in ?? '').startsWith(day))
+      .sort((a, b) =>
+        String(b.data().check_in ?? '').localeCompare(String(a.data().check_in ?? '')),
+      );
+
+    if (action === 'checkin') {
+      const activeOpen = dayDocs.find(
+        (d) =>
+          String(d.data().status ?? '') !== 'ABSENT' &&
+          String(d.data().check_out ?? '') === '',
+      );
+      if (activeOpen) {
+        res.json({
+          ok: true,
+          alreadyCheckedIn: true,
+          memberName,
+          memberCode,
+          action: 'checkin',
+          checkIn: activeOpen.data().check_in,
+          checkOut: '',
+          status: 'PRESENT',
+          message: `${memberName} is already checked in on ${day}.`,
+        });
+        return;
+      }
+
+      const absentDoc = dayDocs.find((d) => String(d.data().status ?? '') === 'ABSENT');
+      if (absentDoc) {
+        await absentDoc.ref.set(
+          {
+            check_in: stampIso,
+            check_out: '',
+            source: 'qr',
+            handled_by: 'Gym Wall QR',
+            handled_by_role: 'MEMBER',
+            status: 'PRESENT',
+          },
+          { merge: true },
+        );
+      } else {
+        const newId = Math.floor(Math.random() * 2 ** 50) + 1;
+        await attendanceCol.doc(String(newId)).set({
+          id: newId,
+          member_id: memberId,
+          check_in: stampIso,
+          check_out: '',
+          source: 'qr',
+          handled_by: 'Gym Wall QR',
+          handled_by_role: 'MEMBER',
+          status: 'PRESENT',
+        });
+      }
+
+      res.json({
+        ok: true,
+        memberName,
+        memberCode,
+        action: 'checkin',
+        checkIn: stampIso,
+        checkOut: '',
+        status: 'PRESENT',
+        message: `Checked in successfully!`,
+      });
+      return;
+    }
+
+    // action === 'checkout'
+    const openDoc = dayDocs.find(
+      (d) =>
+        String(d.data().status ?? '') !== 'ABSENT' &&
+        String(d.data().check_out ?? '') === '',
+    );
+    if (!openDoc) {
+      res.status(400).json({
+        ok: false,
+        error: `No active check-in found for ${memberName} on ${day}. Please check in first.`,
+      });
+      return;
+    }
+
+    await openDoc.ref.set(
+      {
+        check_out: stampIso,
+        status: 'CHECKED_OUT',
+      },
+      { merge: true },
+    );
+
+    res.json({
+      ok: true,
+      memberName,
+      memberCode,
+      action: 'checkout',
+      checkIn: openDoc.data().check_in,
+      checkOut: stampIso,
+      status: 'CHECKED_OUT',
+      message: `Checked out successfully!`,
+    });
+  } catch (err) {
+    console.error('memberWebAttendance error:', err);
+    res.status(500).json({ ok: false, error: 'Server error. Please try again.' });
+  }
+});
+
+async function webReminderTenantAccess(tenantId: string, uid: string, email: string | undefined) {
+  const gym = db.doc(`gyms/${tenantId}`);
+  const gymSnapshot = await gym.get();
+  if (!gymSnapshot.exists) throw new HttpsError('not-found', 'Gym not found.');
+  const ownerUid = gymSnapshot.data()?.ownerUid as string | undefined;
+  if (!ownerUid) throw new HttpsError('failed-precondition', 'Gym owner is missing.');
+  const ownerRef = gym.collection('gym_owners').doc(ownerUid);
+  const owner = await ownerRef.get();
+  if (owner.data()?.active !== true) {
+    throw new HttpsError('permission-denied', 'This gym is not active.');
+  }
+  if (uid === ownerUid && owner.data()?.role === 'OWNER') {
+    return { gym, ownerRef, ownerUid };
+  }
+  const staff = await ownerRef.collection('staffs').doc(uid).get();
+  if (staff.data()?.role !== 'STAFF' || staff.data()?.active !== true ||
+      !email || staff.data()?.email !== email.toLowerCase()) {
+    throw new HttpsError('permission-denied', 'Only an active gym owner or staff member can manage reminders.');
+  }
+  return { gym, ownerRef, ownerUid };
+}
+
+const r2Secrets = [r2AccountId, r2AccessKeyId, r2SecretAccessKey];
+const gymAssetTypes = {
+  logo: true,
+  'upi-qr': true,
+  'member-photo': true,
+} as const;
+type GymAssetType = keyof typeof gymAssetTypes;
+
+const gymAssetMimeTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
+
+function getGymAssetKey(
+  tenantId: string,
+  type: GymAssetType,
+  contentType: string,
+  memberId?: number,
+): string {
+  const extension = contentType === 'image/jpeg' ? 'jpg' : contentType.slice('image/'.length);
+  const version = randomUUID();
+  if (type === 'member-photo') {
+    return `gyms/${tenantId}/members/${memberId}/photo-${version}.${extension}`;
+  }
+  return `gyms/${tenantId}/assets/${type}-${version}.${extension}`;
+}
+
+function validateGymAssetKey(value: unknown): {
+  tenantId: string;
+  type: GymAssetType;
+  key: string;
+} {
+  if (typeof value !== 'string' || value.length > 220) {
+    throw new HttpsError('invalid-argument', 'Invalid image reference.');
+  }
+  const gymAsset = /^gyms\/([A-Za-z0-9_-]{1,128})\/assets\/(logo|upi-qr)(?:-[0-9a-f-]{36})?\.(jpg|png|webp)$/.exec(value);
+  if (gymAsset) return { tenantId: gymAsset[1], type: gymAsset[2] as GymAssetType, key: value };
+  const memberAsset = /^gyms\/([A-Za-z0-9_-]{1,128})\/members\/([1-9][0-9]{0,15})\/photo(?:-[0-9a-f-]{36})?\.(jpg|png|webp)$/.exec(value);
+  if (!memberAsset) throw new HttpsError('invalid-argument', 'Invalid image reference.');
+  return { tenantId: memberAsset[1], type: 'member-photo', key: value };
+}
+
+export const createGymAssetUploadUrl = onCall({ secrets: r2Secrets }, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError('unauthenticated', 'Sign in to upload a gym image.');
+  const tenantId = requireString(request.data?.tenantId, 'gym');
+  const type = request.data?.type as GymAssetType;
+  if (!Object.hasOwn(gymAssetTypes, type)) {
+    throw new HttpsError('invalid-argument', 'Choose a supported gym image.');
+  }
+  const contentType = request.data?.contentType;
+  if (typeof contentType !== 'string' || !gymAssetMimeTypes.has(contentType)) {
+    throw new HttpsError('invalid-argument', 'Use a JPEG, PNG, or WebP image.');
+  }
+  const sizeBytes = request.data?.sizeBytes;
+  if (typeof sizeBytes !== 'number' || !Number.isInteger(sizeBytes) || sizeBytes < 1 || sizeBytes > 3 * 1024 * 1024) {
+    throw new HttpsError('invalid-argument', 'Images must be smaller than 3 MB.');
+  }
+  let memberId: number | undefined;
+  if (type === 'member-photo') {
+    const requestedMemberId = request.data?.memberId;
+    if (typeof requestedMemberId !== 'number' || !Number.isSafeInteger(requestedMemberId) || requestedMemberId <= 0) {
+      throw new HttpsError('invalid-argument', 'Invalid member ID.');
+    }
+    memberId = requestedMemberId;
+  }
+  const email = typeof request.auth?.token.email === 'string' ? request.auth.token.email : undefined;
+  const { gym } = await webReminderTenantAccess(tenantId, uid, email);
+  if (gym.id !== tenantId || (type !== 'member-photo' && (await gym.get()).data()?.ownerUid !== uid)) {
+    throw new HttpsError('permission-denied', 'Only this gym owner can change its images.');
+  }
+  const key = getGymAssetKey(tenantId, type, contentType, memberId);
+  const url = await getSignedUrl(
+    r2Client(),
+    new PutObjectCommand({ Bucket: r2Bucket, Key: key, ContentType: contentType }),
+    { expiresIn: 10 * 60 },
+  );
+  return { key, url, contentType };
+});
+
+export const createGymAssetDownloadUrl = onCall({ secrets: r2Secrets }, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError('unauthenticated', 'Sign in to view gym images.');
+  const { tenantId, key } = validateGymAssetKey(request.data?.key);
+  const email = typeof request.auth?.token.email === 'string' ? request.auth.token.email : undefined;
+  await webReminderTenantAccess(tenantId, uid, email);
+  const url = await getSignedUrl(
+    r2Client(),
+    new GetObjectCommand({ Bucket: r2Bucket, Key: key }),
+    { expiresIn: 10 * 60 },
+  );
+  return { url };
+});
+
+export const deleteGymAsset = onCall({ secrets: r2Secrets }, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError('unauthenticated', 'Sign in to remove a gym image.');
+  const { tenantId, key } = validateGymAssetKey(request.data?.key);
+  const email = typeof request.auth?.token.email === 'string' ? request.auth.token.email : undefined;
+  const { gym } = await webReminderTenantAccess(tenantId, uid, email);
+  const isOwner = (await gym.get()).data()?.ownerUid === uid;
+  if (!isOwner && key.includes('/assets/')) {
+    throw new HttpsError('permission-denied', 'Only this gym owner can remove its images.');
+  }
+  await r2Client().send(new DeleteObjectCommand({ Bucket: r2Bucket, Key: key }));
+  return { deleted: true };
+});
+
+export const registerWebReminderToken = onCall(async (request) => {
+  const authContext = request.auth;
+  const uid = authContext?.uid;
+  if (!uid || !authContext) throw new HttpsError('unauthenticated', 'Sign in to enable reminders.');
+  const tenantId = requireString(request.data?.tenantId, 'gym');
+  const token = requireString(request.data?.token, 'notification token');
+  if (token.length > 8192) throw new HttpsError('invalid-argument', 'Invalid notification token.');
+  const timezoneOffsetMinutes = request.data?.timezoneOffsetMinutes;
+  if (typeof timezoneOffsetMinutes !== 'number' ||
+      !Number.isInteger(timezoneOffsetMinutes) ||
+      timezoneOffsetMinutes < -840 || timezoneOffsetMinutes > 840) {
+    throw new HttpsError('invalid-argument', 'Invalid device timezone.');
+  }
+  const { gym } = await webReminderTenantAccess(
+    tenantId,
+    uid,
+    typeof authContext.token.email === 'string' ? authContext.token.email : undefined,
+  );
+  const id = createHash('sha256').update(`${uid}:${token}`).digest('hex');
+  await gym.collection('web_push_subscriptions').doc(id).set({
+    uid,
+    token,
+    timezoneOffsetMinutes,
+    enabled: true,
+    updatedAt: FieldValue.serverTimestamp(),
+  }, { merge: true });
+  return { registered: true };
+});
+
+export const unregisterWebReminderToken = onCall(async (request) => {
+  const authContext = request.auth;
+  const uid = authContext?.uid;
+  if (!uid || !authContext) throw new HttpsError('unauthenticated', 'Sign in to manage reminders.');
+  const tenantId = requireString(request.data?.tenantId, 'gym');
+  const token = requireString(request.data?.token, 'notification token');
+  const { gym } = await webReminderTenantAccess(
+    tenantId,
+    uid,
+    typeof authContext.token.email === 'string' ? authContext.token.email : undefined,
+  );
+  const id = createHash('sha256').update(`${uid}:${token}`).digest('hex');
+  await gym.collection('web_push_subscriptions').doc(id).delete();
+  return { unregistered: true };
+});
+
+function scheduledTimeUtc(date: string, offsetDays: number, time: string, timezoneOffsetMinutes: number): number | null {
+  const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  const timeMatch = /^(\d{1,2}):(\d{2})$/.exec(time);
+  if (!dateMatch || !timeMatch) return null;
+  const [, year, month, day] = dateMatch;
+  const hour = Number(timeMatch[1]);
+  const minute = Number(timeMatch[2]);
+  if (hour > 23 || minute > 59) return null;
+  return Date.UTC(Number(year), Number(month) - 1, Number(day) + offsetDays, hour, minute)
+    - timezoneOffsetMinutes * 60_000;
+}
+
+async function claimWebReminder(id: string, details: Record<string, unknown>): Promise<boolean> {
+  const marker = db.collection('_web_reminder_deliveries').doc(id);
+  return db.runTransaction(async (transaction) => {
+    const existing = await transaction.get(marker);
+    if (existing.exists) return false;
+    transaction.create(marker, { ...details, createdAt: FieldValue.serverTimestamp() });
+    return true;
+  });
+}
+
+async function sendWebReminder(
+  subscription: FirebaseFirestore.QueryDocumentSnapshot,
+  deliveryId: string,
+  title: string,
+  body: string,
+): Promise<void> {
+  const data = subscription.data();
+  const marker = db.collection('_web_reminder_deliveries').doc(deliveryId);
+  if (!(await claimWebReminder(deliveryId, {
+    tenantId: subscription.ref.parent.parent?.id ?? '',
+    uid: data.uid,
+    type: title === 'GymPulse daily dues' ? 'daily-summary' : 'membership-due',
+  }))) return;
+  try {
+    await getMessaging().send({
+      token: String(data.token),
+      notification: { title, body },
+      webpush: {
+        notification: { icon: '/icons/Icon-192.png', badge: '/icons/Icon-192.png' },
+        fcmOptions: { link: 'https://gympulse-three.vercel.app/' },
+      },
+    });
+    await marker.set({ deliveredAt: FieldValue.serverTimestamp(), status: 'sent' }, { merge: true });
+  } catch (error) {
+    const code = (error as { code?: string }).code ?? '';
+    if (code.includes('registration-token-not-registered') ||
+        code.includes('invalid-registration-token')) {
+      await subscription.ref.delete();
+    }
+    await marker.set({ status: 'failed', errorCode: code }, { merge: true });
+    console.warn('Could not deliver GymPulse web reminder', { deliveryId, code });
+  }
+}
+
+export const dispatchWebReminders = onSchedule(
+  { schedule: 'every 1 minutes', timeZone: 'UTC', maxInstances: 1 },
+  async (event) => {
+    const scheduledAt = event.scheduleTime ? new Date(event.scheduleTime) : new Date();
+    const windowEnd = Math.floor(scheduledAt.getTime() / 60_000) * 60_000;
+    const windowStart = windowEnd - 2 * 60_000;
+    const gyms = await db.collection('gyms').get();
+
+    for (const gym of gyms.docs) {
+      const gymData = gym.data();
+      const ownerUid = gymData.ownerUid as string | undefined;
+      if (!ownerUid) continue;
+      const ownerRef = gym.ref.collection('gym_owners').doc(ownerUid);
+      const owner = await ownerRef.get();
+      if (owner.data()?.active !== true || owner.data()?.role !== 'OWNER') continue;
+      const [subscriptionsSnapshot, rulesSnapshot, membersSnapshot] = await Promise.all([
+        gym.ref.collection('web_push_subscriptions').where('enabled', '==', true).get(),
+        ownerRef.collection('reminder_rules').get(),
+        ownerRef.collection('members').get(),
+      ]);
+      if (subscriptionsSnapshot.empty || rulesSnapshot.empty) continue;
+
+      const rules: Array<Record<string, unknown> & { id: string }> = rulesSnapshot.docs
+        .map((rule) => ({ id: rule.id, ...rule.data() } as Record<string, unknown> & { id: string }))
+        .filter((rule) => rule.enabled === 1 || rule.enabled === true);
+      const members: Array<Record<string, unknown> & { id: string }> = membersSnapshot.docs
+        .map((member) => ({ id: member.id, ...member.data() } as Record<string, unknown> & { id: string }))
+        .filter((member) => member.status !== 'INACTIVE' && member.status !== 'FROZEN');
+
+      for (const subscription of subscriptionsSnapshot.docs) {
+        const offset = Number(subscription.data().timezoneOffsetMinutes ?? 0);
+        if (!Number.isInteger(offset) || offset < -840 || offset > 840) continue;
+        const localNow = new Date(windowEnd + offset * 60_000);
+        const localDate = localNow.toISOString().slice(0, 10);
+        const inSevenDays = new Date(localNow.getTime() + 7 * 86_400_000).toISOString().slice(0, 10);
+        const todayDue = members.filter((member) =>
+          member.status === 'ACTIVE' && String(member.due_date ?? '') === localDate);
+        const soon = members.filter((member) =>
+          member.status === 'ACTIVE' && String(member.due_date ?? '') > localDate &&
+          String(member.due_date ?? '') <= inSevenDays).length;
+        const overdue = members.filter((member) =>
+          member.status === 'ACTIVE' && String(member.due_date ?? '') < localDate).length;
+
+        for (const rule of rules) {
+          const offsetDays = Number(rule.offset_days);
+          const time = String(rule.time_of_day ?? '');
+          if (!Number.isInteger(offsetDays)) continue;
+          for (const member of members) {
+            const fireAt = scheduledTimeUtc(String(member.due_date ?? ''), -offsetDays, time, offset);
+            if (fireAt == null || fireAt < windowStart || fireAt > windowEnd) continue;
+            const memberName = String(member.name ?? 'Member');
+            const label = offsetDays === 0
+              ? 'due today'
+              : offsetDays > 0
+                ? `due in ${offsetDays} days`
+                : 'overdue';
+            const deliveryId = createHash('sha256')
+              .update(`${gym.id}:${subscription.id}:${member.id ?? ''}:${rule.id}:${String(member.due_date)}`)
+              .digest('hex');
+            await sendWebReminder(
+              subscription,
+              deliveryId,
+              'Membership fee reminder',
+              `${memberName} is ${label}.`,
+            );
+          }
+        }
+
+        const summaryAt = scheduledTimeUtc(localDate, 0, '09:00', offset);
+        if (summaryAt != null && summaryAt >= windowStart && summaryAt <= windowEnd) {
+          const deliveryId = createHash('sha256')
+            .update(`${gym.id}:${subscription.id}:daily-summary:${localDate}`)
+            .digest('hex');
+          await sendWebReminder(
+            subscription,
+            deliveryId,
+            'GymPulse daily dues',
+            `${todayDue.length} due today. ${soon} due soon; ${overdue} overdue.`,
+          );
+        }
+      }
+    }
+  },
+);

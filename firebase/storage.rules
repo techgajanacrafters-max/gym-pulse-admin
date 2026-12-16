@@ -1,0 +1,10 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Subscription screenshot uploads were removed. Existing files are not
+    // automatically deleted, but clients can no longer add new objects.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
