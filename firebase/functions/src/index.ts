@@ -17,7 +17,15 @@ const storage = getStorage();
 const r2AccountId = defineSecret('R2_ACCOUNT_ID');
 const r2AccessKeyId = defineSecret('R2_ACCESS_KEY_ID');
 const r2SecretAccessKey = defineSecret('R2_SECRET_ACCESS_KEY');
+const gupshupApiKey = defineSecret('GUPSHUP_API_KEY');
 const r2Bucket = 'gympulse';
+
+const defaultGupshupConfig = {
+  appId: '1d414484-75be-445c-8365-142a8cee76de',
+  appName: 'WhatsAppAPIv1',
+  sourcePhone: '919486361101',
+  defaultMonthlyLimit: 400,
+};
 
 function r2Client(): S3Client {
   return new S3Client({
@@ -784,6 +792,12 @@ function validateGymAssetKey(value: unknown): {
   }
   const gymAsset = /^gyms\/([A-Za-z0-9_-]{1,128})\/assets\/(logo|upi-qr)(?:-[0-9a-f-]{36})?\.(jpg|png|webp)$/.exec(value);
   if (gymAsset) return { tenantId: gymAsset[1], type: gymAsset[2] as GymAssetType, key: value };
+  // Older clients stored image keys under tenants/ with a timestamp suffix.
+  // Accept only the image shapes those clients created, then authorize the gym below.
+  const legacyAsset = /^tenants\/([A-Za-z0-9_-]{1,128})\/(logo|upi-qr)(?:-[0-9]{10,20})?\.(jpg|jpeg|png|webp)$/.exec(value);
+  if (legacyAsset) return { tenantId: legacyAsset[1], type: legacyAsset[2] as GymAssetType, key: value };
+  const legacyMember = /^tenants\/([A-Za-z0-9_-]{1,128})\/members\/([1-9][0-9]{0,15})(?:-[0-9]{10,20})?\.(jpg|jpeg|png|webp)$/.exec(value);
+  if (legacyMember) return { tenantId: legacyMember[1], type: 'member-photo', key: value };
   const memberAsset = /^gyms\/([A-Za-z0-9_-]{1,128})\/members\/([1-9][0-9]{0,15})\/photo(?:-[0-9a-f-]{36})?\.(jpg|png|webp)$/.exec(value);
   if (!memberAsset) throw new HttpsError('invalid-argument', 'Invalid image reference.');
   return { tenantId: memberAsset[1], type: 'member-photo', key: value };
@@ -844,11 +858,11 @@ export const createGymAssetDownloadUrl = onCall({ secrets: r2Secrets }, async (r
 export const deleteGymAsset = onCall({ secrets: r2Secrets }, async (request) => {
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError('unauthenticated', 'Sign in to remove a gym image.');
-  const { tenantId, key } = validateGymAssetKey(request.data?.key);
+  const { tenantId, key, type } = validateGymAssetKey(request.data?.key);
   const email = typeof request.auth?.token.email === 'string' ? request.auth.token.email : undefined;
   const { gym } = await webReminderTenantAccess(tenantId, uid, email);
   const isOwner = (await gym.get()).data()?.ownerUid === uid;
-  if (!isOwner && key.includes('/assets/')) {
+  if (!isOwner && type !== 'member-photo') {
     throw new HttpsError('permission-denied', 'Only this gym owner can remove its images.');
   }
   await r2Client().send(new DeleteObjectCommand({ Bucket: r2Bucket, Key: key }));
@@ -1038,5 +1052,352 @@ export const dispatchWebReminders = onSchedule(
         }
       }
     }
+  },
+);
+
+function normalizeWhatsappPhone(raw: unknown): string | null {
+  const digits = String(raw ?? '').replace(/\D+/g, '');
+  if (digits.length === 10) return `91${digits}`;
+  if (digits.length >= 11 && digits.length <= 15) return digits;
+  return null;
+}
+
+function formatReadableDate(isoDate: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate);
+  if (!match) return isoDate;
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const monthIdx = Number(match[2]) - 1;
+  return `${Number(match[3])} ${months[monthIdx] ?? match[2]} ${match[1]}`;
+}
+
+interface GupshupRuntimeConfig {
+  enabled: boolean;
+  appId: string;
+  appName: string;
+  sourcePhone: string;
+  templateId: string;
+  defaultMonthlyLimit: number;
+}
+
+async function loadGupshupRuntimeConfig(): Promise<GupshupRuntimeConfig> {
+  const snap = await db.collection('platform_settings').doc('whatsapp_gupshup').get();
+  const data = snap.data() ?? {};
+  return {
+    enabled: data.enabled !== false,
+    appId: String(data.appId ?? defaultGupshupConfig.appId).trim() || defaultGupshupConfig.appId,
+    appName: String(data.appName ?? defaultGupshupConfig.appName).trim() || defaultGupshupConfig.appName,
+    sourcePhone: String(data.sourcePhone ?? defaultGupshupConfig.sourcePhone).trim() || defaultGupshupConfig.sourcePhone,
+    templateId: String(data.templateId ?? '').trim(),
+    defaultMonthlyLimit: Number(data.defaultMonthlyLimit ?? defaultGupshupConfig.defaultMonthlyLimit) || 400,
+  };
+}
+
+async function sendGymWhatsappReminder(params: {
+  gymRef: FirebaseFirestore.DocumentReference;
+  gymId: string;
+  gymName: string;
+  member: Record<string, unknown> & { id: string };
+  rule: Record<string, unknown> & { id: string };
+  offsetDays: number;
+  config: GupshupRuntimeConfig;
+  apiKey: string;
+}): Promise<'sent' | 'skipped' | 'quota_exceeded' | 'failed'> {
+  const { gymRef, gymId, gymName, member, rule, offsetDays, config, apiKey } = params;
+  const phone = normalizeWhatsappPhone(member.phone);
+  if (!phone) return 'skipped';
+
+  const dueDate = String(member.due_date ?? '');
+  const deliveryId = createHash('sha256')
+    .update(`${gymId}:${member.id}:${rule.id}:${dueDate}`)
+    .digest('hex');
+  const markerRef = db.collection('_whatsapp_reminder_deliveries').doc(deliveryId);
+  const platformCfgRef = db.collection('platform_settings').doc('whatsapp_gupshup');
+
+  const claimResult = await db.runTransaction<'claimed' | 'already_sent' | 'disabled' | 'quota_exceeded'>(
+    async (tx) => {
+      const [markerSnap, gymSnap] = await Promise.all([tx.get(markerRef), tx.get(gymRef)]);
+      if (markerSnap.exists) return 'already_sent';
+      const gymData = gymSnap.data() ?? {};
+      const waControl = (gymData.whatsappControl as Record<string, unknown> | undefined) ?? {};
+      if (waControl.enabled === false) return 'disabled';
+      const limit = Number(waControl.limit ?? config.defaultMonthlyLimit) || config.defaultMonthlyLimit;
+      const sentCount = Number(waControl.sentCount ?? 0) || 0;
+      if (sentCount >= limit) return 'quota_exceeded';
+      tx.create(markerRef, {
+        gymId,
+        memberId: member.id,
+        ruleId: rule.id,
+        dueDate,
+        phone,
+        status: 'sending',
+        createdAt: FieldValue.serverTimestamp(),
+      });
+      tx.set(
+        gymRef,
+        {
+          whatsappControl: {
+            enabled: waControl.enabled !== false,
+            limit,
+            sentCount: sentCount + 1,
+            lastSentAt: FieldValue.serverTimestamp(),
+          },
+        },
+        { merge: true },
+      );
+      tx.set(
+        platformCfgRef,
+        {
+          appId: config.appId,
+          appName: config.appName,
+          sourcePhone: config.sourcePhone,
+          defaultMonthlyLimit: config.defaultMonthlyLimit,
+          totalSentCount: FieldValue.increment(1),
+          lastSentAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+      return 'claimed';
+    },
+  );
+
+  if (claimResult === 'already_sent' || claimResult === 'disabled') return 'skipped';
+  if (claimResult === 'quota_exceeded') return 'quota_exceeded';
+
+  const statusText = offsetDays === 0
+    ? 'due today'
+    : offsetDays > 0
+      ? `due in ${offsetDays} day${offsetDays === 1 ? '' : 's'}`
+      : `overdue by ${-offsetDays} day${-offsetDays === 1 ? '' : 's'}`;
+  const feeValue = Number(member.plan_fee ?? 0) || 0;
+  const bodyParams = new URLSearchParams({
+    channel: 'whatsapp',
+    source: config.sourcePhone,
+    destination: phone,
+    'src.name': config.appName,
+    template: JSON.stringify({
+      id: config.templateId,
+      params: [
+        String(member.name ?? 'Member'),
+        gymName,
+        statusText,
+        formatReadableDate(dueDate),
+        String(Math.round(feeValue)),
+      ],
+    }),
+  });
+
+  try {
+    const response = await fetch('https://api.gupshup.io/wa/api/v1/template/msg', {
+      method: 'POST',
+      headers: {
+        apikey: apiKey,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: bodyParams.toString(),
+    });
+    const responseText = await response.text();
+    if (!response.ok) {
+      await Promise.all([
+        markerRef.delete(),
+        gymRef.set(
+          { whatsappControl: { sentCount: FieldValue.increment(-1) } },
+          { merge: true },
+        ),
+        platformCfgRef.set(
+          { totalSentCount: FieldValue.increment(-1) },
+          { merge: true },
+        ),
+      ]);
+      console.warn('Gupshup WhatsApp send failed', { gymId, phone, status: response.status, responseText });
+      return 'failed';
+    }
+    await markerRef.set(
+      {
+        status: 'sent',
+        providerResponse: responseText.slice(0, 300),
+        sentAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+    return 'sent';
+  } catch (error) {
+    await Promise.all([
+      markerRef.delete(),
+      gymRef.set(
+        { whatsappControl: { sentCount: FieldValue.increment(-1) } },
+        { merge: true },
+      ),
+      platformCfgRef.set(
+        { totalSentCount: FieldValue.increment(-1) },
+        { merge: true },
+      ),
+    ]);
+    console.warn('Gupshup WhatsApp request error', { gymId, phone, error });
+    return 'failed';
+  }
+}
+
+export const dispatchWhatsappReminders = onSchedule(
+  { schedule: 'every 1 minutes', timeZone: 'UTC', maxInstances: 1, secrets: [gupshupApiKey] },
+  async (event) => {
+    const apiKey = gupshupApiKey.value().trim();
+    if (!apiKey) return;
+    const config = await loadGupshupRuntimeConfig();
+    if (!config.enabled || !config.templateId) return;
+
+    const scheduledAt = event.scheduleTime ? new Date(event.scheduleTime) : new Date();
+    const windowEnd = Math.floor(scheduledAt.getTime() / 60_000) * 60_000;
+    const windowStart = windowEnd - 2 * 60_000;
+    const gyms = await db.collection('gyms').get();
+
+    for (const gym of gyms.docs) {
+      const gymData = gym.data();
+      const ownerUid = gymData.ownerUid as string | undefined;
+      if (!ownerUid) continue;
+      if ((gymData.adminControl as Record<string, unknown> | undefined)?.status === 'paused') continue;
+      if ((gymData.whatsappControl as Record<string, unknown> | undefined)?.enabled === false) continue;
+
+      const ownerRef = gym.ref.collection('gym_owners').doc(ownerUid);
+      const ownerSnap = await ownerRef.get();
+      if (ownerSnap.data()?.active !== true || ownerSnap.data()?.role !== 'OWNER') continue;
+
+      const [waEnabledDoc, tzDoc, rulesSnapshot, membersSnapshot] = await Promise.all([
+        ownerRef.collection('settings').doc('gym.whatsapp_reminders_enabled.v1').get(),
+        ownerRef.collection('settings').doc('gym.timezone_offset_minutes.v1').get(),
+        ownerRef.collection('reminder_rules').get(),
+        ownerRef.collection('members').get(),
+      ]);
+      if (waEnabledDoc.data()?.value !== '1') continue;
+      if (rulesSnapshot.empty || membersSnapshot.empty) continue;
+
+      const offset = Number(tzDoc.data()?.value ?? 330);
+      const tzMinutes = Number.isInteger(offset) && offset >= -840 && offset <= 840 ? offset : 330;
+      const rules = rulesSnapshot.docs
+        .map((r) => ({ id: r.id, ...r.data() } as Record<string, unknown> & { id: string }))
+        .filter((r) => r.enabled === 1 || r.enabled === true)
+        .slice(0, 2);
+      if (rules.length === 0) continue;
+
+      const members = membersSnapshot.docs
+        .map((m) => ({ id: m.id, ...m.data() } as Record<string, unknown> & { id: string }))
+        .filter((m) => m.status !== 'INACTIVE' && m.status !== 'FROZEN');
+      const gymName = String(gymData.name ?? 'GymPulse Gym');
+
+      for (const rule of rules) {
+        const offsetDays = Number(rule.offset_days);
+        const time = String(rule.time_of_day ?? '09:00');
+        if (!Number.isInteger(offsetDays)) continue;
+        for (const member of members) {
+          const fireAt = scheduledTimeUtc(String(member.due_date ?? ''), -offsetDays, time, tzMinutes);
+          if (fireAt == null || fireAt < windowStart || fireAt > windowEnd) continue;
+          const result = await sendGymWhatsappReminder({
+            gymRef: gym.ref,
+            gymId: gym.id,
+            gymName,
+            member,
+            rule,
+            offsetDays,
+            config,
+            apiKey,
+          });
+          if (result === 'quota_exceeded') break;
+        }
+      }
+    }
+  },
+);
+
+export const sendWhatsappRemindersNow = onCall(
+  { secrets: [gupshupApiKey] },
+  async (request) => {
+    const uid = request.auth?.uid;
+    if (!uid) throw new HttpsError('unauthenticated', 'Sign in first.');
+    const tenantId = requireString(request.data?.tenantId, 'tenantId');
+    const gymRef = db.collection('gyms').doc(tenantId);
+    const gymSnap = await gymRef.get();
+    if (!gymSnap.exists) throw new HttpsError('not-found', 'Gym not found.');
+    const gymData = gymSnap.data() ?? {};
+    const ownerUid = String(gymData.ownerUid ?? '');
+    if (uid !== ownerUid) {
+      const staffSnap = await gymRef.collection('gym_owners').doc(ownerUid).collection('staffs').doc(uid).get();
+      if (!staffSnap.exists || staffSnap.data()?.active !== true) {
+        throw new HttpsError('permission-denied', 'Not authorized for this gym.');
+      }
+    }
+
+    const apiKey = gupshupApiKey.value().trim();
+    if (!apiKey) {
+      return { sent: 0, skipped: 0, message: 'Gupshup API key is not configured on the server.' };
+    }
+    const config = await loadGupshupRuntimeConfig();
+    if (!config.enabled) {
+      return { sent: 0, skipped: 0, message: 'WhatsApp API is paused by platform admin.' };
+    }
+    if (!config.templateId) {
+      return {
+        sent: 0,
+        skipped: 0,
+        message: 'Meta template ID is still pending approval. Add it in Admin Web once approved.',
+      };
+    }
+
+    const ownerRef = gymRef.collection('gym_owners').doc(ownerUid);
+    const [tzDoc, rulesSnapshot, membersSnapshot] = await Promise.all([
+      ownerRef.collection('settings').doc('gym.timezone_offset_minutes.v1').get(),
+      ownerRef.collection('reminder_rules').get(),
+      ownerRef.collection('members').get(),
+    ]);
+    const offset = Number(tzDoc.data()?.value ?? 330);
+    const tzMinutes = Number.isInteger(offset) && offset >= -840 && offset <= 840 ? offset : 330;
+    const localDate = new Date(Date.now() + tzMinutes * 60_000).toISOString().slice(0, 10);
+
+    const rules = rulesSnapshot.docs
+      .map((r) => ({ id: r.id, ...r.data() } as Record<string, unknown> & { id: string }))
+      .filter((r) => r.enabled === 1 || r.enabled === true)
+      .slice(0, 2);
+    const members = membersSnapshot.docs
+      .map((m) => ({ id: m.id, ...m.data() } as Record<string, unknown> & { id: string }))
+      .filter((m) => m.status !== 'INACTIVE' && m.status !== 'FROZEN');
+    const gymName = String(gymData.name ?? 'GymPulse Gym');
+
+    let sent = 0;
+    let skipped = 0;
+    let quotaExceeded = false;
+
+    for (const rule of rules) {
+      const offsetDays = Number(rule.offset_days);
+      if (!Number.isInteger(offsetDays)) continue;
+      const targetDueDate = new Date(
+        Date.parse(`${localDate}T00:00:00Z`) + offsetDays * 86_400_000,
+      ).toISOString().slice(0, 10);
+
+      for (const member of members) {
+        if (String(member.due_date ?? '') !== targetDueDate) continue;
+        const result = await sendGymWhatsappReminder({
+          gymRef,
+          gymId: tenantId,
+          gymName,
+          member,
+          rule,
+          offsetDays,
+          config,
+          apiKey,
+        });
+        if (result === 'sent') sent += 1;
+        else if (result === 'quota_exceeded') {
+          quotaExceeded = true;
+          break;
+        } else skipped += 1;
+      }
+      if (quotaExceeded) break;
+    }
+
+    return {
+      sent,
+      skipped,
+      message: quotaExceeded
+        ? `Sent ${sent} WhatsApp reminders. Gym message limit reached.`
+        : `Sent ${sent} WhatsApp reminder(s), ${skipped} skipped.`,
+    };
   },
 );
